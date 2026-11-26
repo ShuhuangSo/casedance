@@ -21,6 +21,9 @@ celerybeat.pid
 site_config.json
 sd_config.json
 
+# 马帮ERP登录凭证（运行时更新，不入库）
+mb_token.json
+
 # 部署脚本（含服务器信息，不入库）
 deploy.sh
 

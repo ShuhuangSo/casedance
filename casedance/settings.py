@@ -19,9 +19,27 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # 加载 .env 配置文件（所有环境差异统一管理）
 try:
     from dotenv import load_dotenv
-    load_dotenv(BASE_DIR / '.env')
 except ImportError:
-    pass
+    # 镜像缺python-dotenv时手动解析.env（不覆盖已有环境变量），避免配置被静默跳过
+    def load_dotenv(dotenv_path):
+        try:
+            with open(dotenv_path, 'r', encoding='utf-8') as _f:
+                for _line in _f:
+                    _line = _line.strip()
+                    if not _line or _line.startswith('#') or '=' not in _line:
+                        continue
+                    _key, _, _val = _line.partition('=')
+                    _key = _key.strip()
+                    if _key.startswith('export '):
+                        _key = _key[7:].strip()
+                    _val = _val.strip()
+                    if len(_val) >= 2 and _val[0] == _val[-1] and _val[0] in ('"', "'"):
+                        _val = _val[1:-1]
+                    if _key and _key not in os.environ:
+                        os.environ[_key] = _val
+        except OSError:
+            pass
+load_dotenv(BASE_DIR / '.env')
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/3.2/howto/deployment/checklist/
@@ -61,6 +79,7 @@ INSTALLED_APPS = [
     'devproduct',  # 产品开发app
     'productbase',  # 上架产品库app
     'feishu',  # 飞书集成（免登 + 通知）
+    'mbapi',  # 马帮ERP订单抓取/物流分区价格
 ]
 
 MIDDLEWARE = [
@@ -251,3 +270,15 @@ if not SD_COOKIES:
 DIFY_INVOICE_APIKEY = os.environ.get('DIFY_INVOICE_APIKEY', '')
 DIFY_EBAY_APIKEY = os.environ.get('DIFY_EBAY_APIKEY', '')
 DIFY_HOST = os.environ.get('DIFY_HOST', '')
+
+# ======================
+# 马帮ERP订单报告（mbapi app，推送飞书工作流）
+# ======================
+MB_DAY_REPORT_URL = os.environ.get('MB_DAY_REPORT_URL', '')
+MB_REPORT_TOKEN = os.environ.get('MB_REPORT_TOKEN', '')
+
+# ======================
+# UBI(eTower)物流跟踪账号（mbapi物流跟踪接口用）
+# ======================
+ETOWER_USER = os.environ.get('ETOWER_USER', '')
+ETOWER_PASSWORD = os.environ.get('ETOWER_PASSWORD', '')

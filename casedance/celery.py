@@ -64,6 +64,18 @@ app.conf.beat_schedule = {
         'task': 'productbase.tasks.retry_stuck_image_migrations',  # 重试图片迁移
         'schedule': timedelta(minutes=30),  # 每30分钟一次
     },
+    'mb-get-oneweek-orders-daily': {
+        'task': 'mbapi.tasks.get_oneweek_orders',  # 获取马帮最近7天订单
+        'schedule': crontab(minute='30', hour='0'),  # 每天0点30分执行
+    },
+    'mb-send-day-report-daily': {
+        'task': 'mbapi.tasks.get_day_orders_report_task',  # 马帮订单日报发送飞书
+        'schedule': crontab(minute='0', hour='9'),  # 每天9点执行
+    },
+    'mb-send-week-report-weekly': {
+        'task': 'mbapi.tasks.get_week_orders_report_task',  # 马帮订单周报发送飞书
+        'schedule': crontab(minute='0', hour='10', day_of_week=2),  # 每周二10点执行
+    },
 }
 # 自动从所有已注册的django app中加载任务
 app.autodiscover_tasks(lambda: settings.INSTALLED_APPS)

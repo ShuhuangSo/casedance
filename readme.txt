@@ -324,3 +324,16 @@ v1.7.5
 店铺库存增加累计广告费、累计净利润字段（广告费按item_id均摊并转RMB）
 广告报表Excel导入兼容西班牙语/英语版本（按表头关键字识别列，西/英日期月份与状态值自动归一化）
 广告报表增加currency字段（西语=店铺本币/英语=USD，按表头标注识别），广告费换RMB按行币种分别用对应汇率
+v1.7.6
+迁移mbapi项目为mbapi app（马帮ERP订单抓取/物流分区/渠道价格计算）
+新增订单表orders/订单商品表items（保留原表名，报表SQL与sql-query兼容）
+新增马帮接口：/mb/订单列表、SQL查询、任务结果、同步订单、celery任务状态、日报周报、cookie管理、订单物流价格计算；/logistic/物流分区与价格导入（保持原路径，免认证）
+sql-query接口增加表白名单（仅允许查询orders/items表）
+物流分区/价格计算复用mercado的ShippingAreaCode/ShippingPrice模型
+新增import_mb_logistics补数命令（只增不删不改，保护mercado手工修改）
+celery beat新增3条定时任务：每日00:30同步近7天订单、每日9点日报、每周二10点周报
+马帮报表URL/token配置迁移至.env（MB_DAY_REPORT_URL/MB_REPORT_TOKEN）
+mb_token.json为运行时登录凭证，已gitignore不入库
+新增物流跟踪接口/mb/get_tracking_info/（UBI渠道经eTower查询，其余渠道返回空跟踪信息；账号密码配置ETOWER_USER/ETOWER_PASSWORD）
+新增物流跟踪过程接口/mb/get_tracking_detail/（入参同get_tracking_info，返回全部轨迹events列表，时间倒序最新在前）
+修复.env加载：镜像缺python-dotenv时兜底手动解析，不再静默跳过

@@ -333,4 +333,7 @@ urlpatterns = [
             {'document_root': settings.MEDIA_ROOT}),  # 配置media root
     path('api/', include(router.urls)),
     path('api/feishu/', include('feishu.urls')),
+    # 马帮ERP接口（保持mbapi项目原路径，免认证）
+    path('mb/', include('mbapi.urls')),
+    path('logistic/', include('mbapi.logistic_urls')),
 ]

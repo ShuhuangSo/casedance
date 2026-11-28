@@ -337,3 +337,6 @@ mb_token.json为运行时登录凭证，已gitignore不入库
 新增物流跟踪接口/mb/get_tracking_info/（UBI渠道经eTower查询，其余渠道返回空跟踪信息；账号密码配置ETOWER_USER/ETOWER_PASSWORD）
 新增物流跟踪过程接口/mb/get_tracking_detail/（入参同get_tracking_info，返回全部轨迹events列表，时间倒序最新在前）
 修复.env加载：镜像缺python-dotenv时兜底手动解析，不再静默跳过
+v1.7.7
+修复大数据量同步订单时celery进程被OOM杀死问题：get_mb_orders改为逐页抓取处理订单、商品明细分批拉取即时入库释放，不再全量囤积内存
+BeautifulSoup解析器优先使用lxml（更快省内存），缺lxml时回退内置解析器

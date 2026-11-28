@@ -13,6 +13,13 @@ from django.db.models import Count
 from mbapi.models import Orders, OrderItems
 from mbapi.utils import load_config
 
+# BeautifulSoup解析器：优先lxml（更快更省内存），环境缺lxml时回退内置解析器
+try:
+    import lxml  # noqa: F401
+    _BS_PARSER = 'lxml'
+except ImportError:
+    _BS_PARSER = 'html.parser'
+
 
 # 通用时间解析函数，处理各种时间格式和时区信息
 def robust_time_parse(time_str, default=None):
@@ -104,7 +111,7 @@ def get_mb_orders(start_time, end_time):
     try:
         # 获取第一页数据确定总页数
         first_page = send_order_requests(start_time, end_time, 1)
-        soup = BeautifulSoup(first_page.content, 'html.parser')
+        soup = BeautifulSoup(first_page.content, _BS_PARSER)
         error_p = soup.find('p')
 
         if first_page.status_code != 200:
@@ -115,6 +122,7 @@ def get_mb_orders(start_time, end_time):
             return {"status": "error", "message": "cookies过期"}
 
         orders_data = first_page.json()
+        del soup, error_p, first_page  # 及时释放首页原始内容和解析树
 
         # 适配新接口格式：检查 success 字段
         if 'success' in orders_data and not orders_data['success']:
@@ -123,7 +131,8 @@ def get_mb_orders(start_time, end_time):
                 "message": orders_data.get('message') or "接口返回失败"
             }
 
-        all_orders = orders_data.get('orderDataList', [])
+        # 首页订单先取出（不囤积全量），后续逐页抓取处理，避免内存暴涨导致OOM
+        first_orders = orders_data.pop('orderDataList', [])
 
         # 新接口可能不返回 pageCount，通过实际返回数据量判断是否还有下一页
         page_count = orders_data.get('pageCount')
@@ -131,24 +140,34 @@ def get_mb_orders(start_time, end_time):
             total_page = math.ceil(page_count / 500)
         else:
             total_page = 1 if len(
-                all_orders) < 500 else 2  # 如果第一页满500条，尝试获取下一页
+                first_orders) < 500 else 2  # 如果第一页满500条，尝试获取下一页
 
-        # 获取剩余页数据
-        for page in range(2, total_page + 1):
-            response = send_order_requests(start_time, end_time, page)
-            if response.status_code == 200:
-                page_data = response.json()
-                all_orders.extend(page_data.get('orderDataList', []))
+        def iter_orders():
+            """逐页抓取并产出订单，一页产出完立即释放，不囤积全部订单"""
+            nonlocal first_orders
+            pending, first_orders = first_orders, None
+            for page in range(1, total_page + 1):
+                if page > 1:
+                    response = send_order_requests(start_time, end_time, page)
+                    pending = (response.json().pop('orderDataList', [])
+                               if response.status_code == 200 else [])
+                for order in pending:
+                    yield order
+                pending = []  # 本页订单产出完立即释放
 
         create_num = 0  # 新增订单数量
         update_num = 0  # 更新订单数量
-        # 处理所有订单数据
-        for order in all_orders:
+        total_num = 0  # 抓取订单总数量
+        id_list = []  # 订单ID列表（供后续批量拉取商品明细）
+        # 逐页处理订单数据
+        for order in iter_orders():
+            id_list.append(order['id'])
+            total_num += 1
             # 物流信息
             carrier_name = ''
             carrier_company = ''
             cansend1logisticsHtml = order['cansend1logisticsHtml']
-            soup = BeautifulSoup(cansend1logisticsHtml, 'html.parser')
+            soup = BeautifulSoup(cansend1logisticsHtml, _BS_PARSER)
             p_tag = soup.find('p')
             if p_tag:
                 text = p_tag.get_text()
@@ -308,93 +327,86 @@ def get_mb_orders(start_time, end_time):
             orders.save()
             create_num += 1  # 新增订单数量+1
 
-        id_list = []
-        for order in all_orders:
-            id_list.append(order['id'])
-
-        # 分批处理并收集所有订单商品数据
-        # 使用字典存储商品数据，键为订单ID
-        all_items = {}
+        # 分批拉取订单商品数据，每批拉完立即解析入库并释放HTML，不囤积（防OOM）
         batch_size = 1000  # 每批处理的订单数量
         for i in range(0, len(id_list), batch_size):
             batch_ids = id_list[i:i + batch_size]
             order_ids = ','.join(batch_ids)
-            if order_ids:
-                response = send_item_requests(order_ids)
-                if response.status_code == 200:
-                    order_items = response.json()
-                    items = order_items.get('order_list_html_header', {})
-                    # 合并字典数据
-                    for order_id, item_data in items.items():
-                        all_items[order_id] = item_data
+            if not order_ids:
+                continue
+            response = send_item_requests(order_ids)
+            if response.status_code != 200:
+                continue
+            order_items = response.json()
+            all_items = order_items.get('order_list_html_header', {})
+            # 逐单解析商品数据并入库
+            for order_id, items in all_items.items():
+                od = Orders.objects.filter(order_id=order_id).first()
+                if od:
+                    if od.is_change_confirm:
+                        # 订单更新了发货状态 --> 删除所有商品数据，不管有没有变化，都重新
+                        OrderItems.objects.filter(order=od).delete()
+                        od.sku_total_qty = 0
+                        od.is_change_confirm = False
+                        od.save()
+                    if od.sku_total_qty:
+                        # 订单商品项已经更新过了，跳过
+                        continue
+                    # 解析商品数据
+                    soup = BeautifulSoup(items, _BS_PARSER)
+                    tr_tags = soup.find_all('tr')
+                    for tr in tr_tags:
+                        # 获取 SKU 编号
+                        sku_tag = tr.find('a',
+                                          attrs={"data-copy-id":
+                                                 "copySkuNumber"})
+                        sku = sku_tag.text
+                        # 获取图片
+                        img_tag = tr.find('img')
+                        img_src = img_tag.get('src')
+                        # 获取数量
+                        qty_tag = tr.find('span', class_='stock-product-nums')
+                        qty = qty_tag.text
+                        # 获取item id 和 url
+                        item_id_tag = sku_tag.find_next('a')
+                        item_id = item_id_tag.text if item_id_tag else ''
+                        item_url = item_id_tag['href'] if item_id_tag else ''
+                        # 获取商品名称
+                        item_name_tag = tr.find(
+                            'span', attrs={"data-field": "productName"})
+                        item_name = item_name_tag['title']
+                        # 获取商品规格
+                        specifics_tag = tr.find('p',
+                                                attrs={"data-field": "specifics"})
+                        specifics = specifics_tag['data-original-title'].replace(
+                            "<br/>", ",")
+                        # 获取商品成本价格
+                        price = None
+                        price_td = tr.find('td', attrs={"data-field": "sellPrice"})
+                        if price_td:
+                            price_p = price_td.find('p')
+                            if price_p:
+                                price = price_p.text.strip()
 
-        # 统一处理所有商品数据
-        for order_id, items in all_items.items():
-            od = Orders.objects.filter(order_id=order_id).first()
-            if od:
-                if od.is_change_confirm:
-                    # 订单更新了发货状态 --> 删除所有商品数据，不管有没有变化，都重新
-                    OrderItems.objects.filter(order=od).delete()
-                    od.sku_total_qty = 0
-                    od.is_change_confirm = False
+                        OrderItems.objects.create(order=od,
+                                                  item_id=item_id,
+                                                  item_url=item_url,
+                                                  platform_property=specifics,
+                                                  sku=sku,
+                                                  item_name=item_name,
+                                                  item_qty=int(qty),
+                                                  image_url=img_src,
+                                                  item_cost=float(price))
+                    # 更新订单商品总数量
+                    od.sku_total_qty = len(tr_tags)
                     od.save()
-                if od.sku_total_qty:
-                    # 订单商品项已经更新过了，跳过
-                    continue
-                # 解析商品数据
-                soup = BeautifulSoup(items, 'html.parser')
-                tr_tags = soup.find_all('tr')
-                for tr in tr_tags:
-                    # 获取 SKU 编号
-                    sku_tag = tr.find('a',
-                                      attrs={"data-copy-id":
-                                             "copySkuNumber"})
-                    sku = sku_tag.text
-                    # 获取图片
-                    img_tag = tr.find('img')
-                    img_src = img_tag.get('src')
-                    # 获取数量
-                    qty_tag = tr.find('span', class_='stock-product-nums')
-                    qty = qty_tag.text
-                    # 获取item id 和 url
-                    item_id_tag = sku_tag.find_next('a')
-                    item_id = item_id_tag.text if item_id_tag else ''
-                    item_url = item_id_tag['href'] if item_id_tag else ''
-                    # 获取商品名称
-                    item_name_tag = tr.find(
-                        'span', attrs={"data-field": "productName"})
-                    item_name = item_name_tag['title']
-                    # 获取商品规格
-                    specifics_tag = tr.find('p',
-                                            attrs={"data-field": "specifics"})
-                    specifics = specifics_tag['data-original-title'].replace(
-                        "<br/>", ",")
-                    # 获取商品成本价格
-                    price = None
-                    price_td = tr.find('td', attrs={"data-field": "sellPrice"})
-                    if price_td:
-                        price_p = price_td.find('p')
-                        if price_p:
-                            price = price_p.text.strip()
-
-                    OrderItems.objects.create(order=od,
-                                              item_id=item_id,
-                                              item_url=item_url,
-                                              platform_property=specifics,
-                                              sku=sku,
-                                              item_name=item_name,
-                                              item_qty=int(qty),
-                                              image_url=img_src,
-                                              item_cost=float(price))
-                # 更新订单商品总数量
-                od.sku_total_qty = len(tr_tags)
-                od.save()
+            del all_items, order_items  # 本批处理完立即释放HTML
 
         return {
             "status":
             "success",
             "message":
-            f"获取到 {len(all_orders)} 个订单数据，新增 {create_num} 个，更新 {update_num} 个"
+            f"获取到 {total_num} 个订单数据，新增 {create_num} 个，更新 {update_num} 个"
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}

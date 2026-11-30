@@ -94,6 +94,11 @@ class Manager(models.Model):
                             max_length=30,
                             verbose_name='负责人名称',
                             help_text='负责人名称')
+    feishu_user_id = models.CharField(null=True,
+                                      blank=True,
+                                      max_length=64,
+                                      verbose_name='飞书用户id',
+                                      help_text='飞书用户id')
     is_leader = models.BooleanField(default=False,
                                     verbose_name='是否组长',
                                     help_text='是否组长')
@@ -144,6 +149,11 @@ class Accounts(models.Model):
                             max_length=30,
                             verbose_name='帐号名称',
                             help_text='帐号名称')
+    nick_name = models.CharField(null=True,
+                                 blank=True,
+                                 max_length=30,
+                                 verbose_name='账号昵称',
+                                 help_text='账号昵称')
     manager = models.ForeignKey(Manager,
                                 null=True,
                                 related_name='manager_accounts',

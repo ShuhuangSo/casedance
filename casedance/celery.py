@@ -76,6 +76,10 @@ app.conf.beat_schedule = {
         'task': 'mbapi.tasks.get_week_orders_report_task',  # 马帮订单周报发送飞书
         'schedule': crontab(minute='0', hour='10', day_of_week=2),  # 每周二10点执行
     },
+    'mb-low-profit-notify-daily': {
+        'task': 'mbapi.tasks.sync_low_profit_orders',  # 马帮已结算订单低利润/亏本检查通知
+        'schedule': crontab(minute='0', hour='11'),  # 每天11点执行
+    },
 }
 # 自动从所有已注册的django app中加载任务
 app.autodiscover_tasks(lambda: settings.INSTALLED_APPS)

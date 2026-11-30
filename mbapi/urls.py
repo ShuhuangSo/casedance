@@ -46,4 +46,18 @@ urlpatterns = [
     path('get_tracking_detail/',
          views.GetTrackingDetailView.as_view(),
          name='mb_get_tracking_detail'),
+    # 低利润通知设置查询/更新（抓取天数/低利润阈值）
+    path('notify_settings/',
+         views.NotifySettingsView.as_view(),
+         name='mb_notify_settings'),
+    # 低利润通知日志查询（?batch_id= 查批次明细）
+    path('notify_logs/', views.NotifyLogsView.as_view(), name='mb_notify_logs'),
+    # 手动触发低利润检查通知（测试用）
+    path('sync_low_profit_orders/',
+         views.SyncLowProfitOrdersView.as_view(),
+         name='mb_sync_low_profit_orders'),
+    # 重发飞书通知（批次发送失败后补发）
+    path('notify_resend/',
+         views.NotifyResendView.as_view(),
+         name='mb_notify_resend'),
 ]

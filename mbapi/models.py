@@ -61,6 +61,9 @@ class Orders(models.Model):
     ex_rate = models.FloatField(null=True, blank=True, verbose_name='汇率（原始货币）')
     transaction_id = models.CharField(max_length=30, null=True, blank=True, verbose_name='TransactionId')
     platform_note = models.CharField(max_length=600, null=True, blank=True, verbose_name='平台备注')
+    # 低利润通知信息
+    is_notified = models.BooleanField(default=False, null=True, verbose_name='是否已通知低利润')
+    notified_time = models.DateTimeField(null=True, blank=True, verbose_name='低利润通知时间')
 
     class Meta:
         db_table = 'orders'
@@ -91,3 +94,93 @@ class OrderItems(models.Model):
 
     def __str__(self):
         return self.sku or ''
+
+
+# 低利润通知配置（单例行，前端可查改）
+class MbNotifyConfig(models.Model):
+    id = models.AutoField(primary_key=True)
+    fetch_days = models.IntegerField(default=30, verbose_name='抓取天数')
+    profit_threshold = models.FloatField(default=5.0, verbose_name='低利润阈值(元)')
+    updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间')
+
+    class Meta:
+        db_table = 'mb_notify_config'
+        verbose_name = '低利润通知配置'
+        verbose_name_plural = verbose_name
+
+    @classmethod
+    def get_solo(cls):
+        """单例配置（固定 pk=1），不存在时按默认值创建"""
+        return cls.objects.get_or_create(pk=1)[0]
+
+    def __str__(self):
+        return 'fetch_days=%s,profit_threshold=%s' % (self.fetch_days,
+                                                      self.profit_threshold)
+
+
+# 低利润通知批次（每次执行一行，0命中/抓取失败也留痕）
+class MbNotifyBatch(models.Model):
+    id = models.AutoField(primary_key=True)
+    batch_id = models.CharField(max_length=40, unique=True, db_index=True, verbose_name='批次号')
+    fetch_days = models.IntegerField(default=0, verbose_name='抓取天数')
+    profit_threshold = models.FloatField(default=0, verbose_name='低利润阈值(元)')
+    start_time = models.DateTimeField(null=True, blank=True, verbose_name='抓取开始时间')
+    end_time = models.DateTimeField(null=True, blank=True, verbose_name='抓取结束时间')
+    fetch_status = models.CharField(max_length=10, verbose_name='抓取状态(success/error)')
+    fetch_message = models.CharField(max_length=500, null=True, blank=True, verbose_name='抓取结果消息')
+    total_fetched = models.IntegerField(default=0, verbose_name='抓取订单数')
+    notified_count = models.IntegerField(default=0, verbose_name='本次新通知数')
+    loss_count = models.IntegerField(default=0, verbose_name='亏本订单数(命中,含已通知)')
+    low_profit_count = models.IntegerField(default=0, verbose_name='低利润订单数(命中,含已通知)')
+    # logged(无新通知)/sent(飞书已写入)/failed(飞书发送失败,供补发)
+    notify_status = models.CharField(max_length=10, default='logged', verbose_name='通知状态')
+    notify_message = models.CharField(max_length=500, null=True, blank=True, verbose_name='通知结果消息')
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name='批次时间')
+
+    class Meta:
+        db_table = 'mb_notify_batch'
+        verbose_name = '低利润通知批次'
+        verbose_name_plural = verbose_name
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.batch_id
+
+
+# 低利润通知明细（逐单一行，快照式不可变）
+class MbNotifyLog(models.Model):
+    id = models.AutoField(primary_key=True)
+    batch = models.ForeignKey(MbNotifyBatch,
+                              related_name='logs',
+                              on_delete=models.CASCADE,
+                              verbose_name='批次')
+    order = models.ForeignKey(Orders,
+                              null=True,
+                              blank=True,
+                              on_delete=models.SET_NULL,
+                              verbose_name='订单')
+    order_number = models.CharField(max_length=30, verbose_name='订单号')
+    store_name = models.CharField(max_length=50, null=True, blank=True, verbose_name='店铺账号名')
+    feishu_user_id = models.CharField(max_length=64,
+                                      null=True,
+                                      blank=True,
+                                      verbose_name='负责人飞书用户id')
+    paid_time = models.DateTimeField(null=True, blank=True, verbose_name='订单时间')
+    order_amount_f = models.FloatField(null=True, blank=True, verbose_name='订单金额(原始货币)')
+    currency = models.CharField(max_length=10, null=True, blank=True, verbose_name='币种')
+    item_ids = models.CharField(max_length=500,
+                                null=True,
+                                blank=True,
+                                verbose_name='ItemID列表(多个逗号分隔)')
+    profit_rmb = models.FloatField(null=True, blank=True, verbose_name='利润(人民币)')
+    loss_type = models.CharField(max_length=10, verbose_name='类型(亏本/低利润)')
+    notified_time = models.DateTimeField(verbose_name='通知时间')
+
+    class Meta:
+        db_table = 'mb_notify_log'
+        verbose_name = '低利润通知明细'
+        verbose_name_plural = verbose_name
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.order_number or ''

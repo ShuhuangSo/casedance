@@ -2,15 +2,18 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import math
+import os
+import uuid
 
 import requests
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.conf import settings
-from django.db import connection
-from django.db.models import Count
+from django.db import connection, transaction
+from django.db.models import Count, Q
 
-from mbapi.models import Orders, OrderItems
+from bonus.models import Accounts
+from mbapi.models import MbNotifyBatch, MbNotifyConfig, MbNotifyLog, OrderItems, Orders
 from mbapi.utils import load_config
 
 # BeautifulSoup解析器：优先lxml（更快更省内存），环境缺lxml时回退内置解析器
@@ -104,13 +107,13 @@ def get_oneweek_orders():
     return get_mb_orders(start_time, end_time)
 
 
-def get_mb_orders(start_time, end_time):
+def get_mb_orders(start_time, end_time, extra_form=None):
     """
     获取mb订单数据
     """
     try:
         # 获取第一页数据确定总页数
-        first_page = send_order_requests(start_time, end_time, 1)
+        first_page = send_order_requests(start_time, end_time, 1, extra_form=extra_form)
         soup = BeautifulSoup(first_page.content, _BS_PARSER)
         error_p = soup.find('p')
 
@@ -148,7 +151,7 @@ def get_mb_orders(start_time, end_time):
             pending, first_orders = first_orders, None
             for page in range(1, total_page + 1):
                 if page > 1:
-                    response = send_order_requests(start_time, end_time, page)
+                    response = send_order_requests(start_time, end_time, page, extra_form=extra_form)
                     pending = (response.json().pop('orderDataList', [])
                                if response.status_code == 200 else [])
                 for order in pending:
@@ -159,6 +162,7 @@ def get_mb_orders(start_time, end_time):
         update_num = 0  # 更新订单数量
         total_num = 0  # 抓取订单总数量
         id_list = []  # 订单ID列表（供后续批量拉取商品明细）
+        db_ids = []  # 处理过的Orders.id列表（供低利润检查）
         # 逐页处理订单数据
         for order in iter_orders():
             id_list.append(order['id'])
@@ -181,6 +185,22 @@ def get_mb_orders(start_time, end_time):
                                        ).first()
             mark_update = False  # 标记是否已更新订单
             if od:
+                db_ids.append(od.id)  # 收集本批处理的订单（供低利润检查）
+                # 刷新利润字段：已结算运费后抓取的利润比建库时更准确；
+                # 空值/解析失败保留原值，值有变化才保存（不影响更新计数）
+                new_vals = {}
+                for src, dst in (('profit', 'profit_rmb'),
+                                 ('profit_original', 'profit_f'),
+                                 ('profit_rate', 'margin')):
+                    if order.get(src):
+                        try:
+                            new_vals[dst] = float(order[src].replace(',', ''))
+                        except ValueError:
+                            pass
+                if any(getattr(od, k) != v for k, v in new_vals.items()):
+                    for k, v in new_vals.items():
+                        setattr(od, k, v)
+                    od.save()
                 # 订单更新了发货状态 --> 更新所有可能变化的字段
                 if od.order_status != order['showOrderStatusText'] and order[
                         'showOrderStatusText'] == '已发货':
@@ -325,6 +345,7 @@ def get_mb_orders(start_time, end_time):
             orders.platform_note = order['buyerMessageText'][:500] if order[
                 'buyerMessageText'] else None  # 买家留言/平台备注(截取前500字符)
             orders.save()
+            db_ids.append(orders.id)  # 收集本批处理的订单（供低利润检查）
             create_num += 1  # 新增订单数量+1
 
         # 分批拉取订单商品数据，每批拉完立即解析入库并释放HTML，不囤积（防OOM）
@@ -406,14 +427,15 @@ def get_mb_orders(start_time, end_time):
             "status":
             "success",
             "message":
-            f"获取到 {total_num} 个订单数据，新增 {create_num} 个，更新 {update_num} 个"
+            f"获取到 {total_num} 个订单数据，新增 {create_num} 个，更新 {update_num} 个",
+            "order_ids": db_ids,  # 本批处理的Orders.id列表（供低利润检查）
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
 
 # 发送请求获取订单数据
-def send_order_requests(start_time, end_time, page):
+def send_order_requests(start_time, end_time, page, extra_form=None):
     config = load_config()
     headers = {
         "cookie": config["cookie"],
@@ -430,6 +452,8 @@ def send_order_requests(start_time, end_time, page):
         "TextZd": "",
         "post_tableBase": "1"
     }
+    if extra_form:
+        form_data.update(extra_form)  # 追加业务筛选项（如fixCategory[]已结算运费筛选）
     # 定义API URL
     api_url = "https://vip.mabangerp.com/index.php?mod=order.oTc"
     # 发送POST请求
@@ -1065,3 +1089,382 @@ def get_week_orders_report_task():
     except Exception as e:
         print(f"获取订单数据出错: {str(e)}")
         return {"status": "error", "message": str(e)}
+
+
+# ======================
+# 低利润/亏本订单检查通知（马帮已结算运费订单）
+# ======================
+
+# 已结算运费订单 + 排除重发订单的筛选参数：
+#   fixCategory[]=10 inside（已结算运费）；fixCategory[]=5 outside（重发订单排除）
+# 重发订单必然亏本（补发成本），不计入检查。注意键名必须带[]，值为列表时
+# urlencode成重复键 fixCategory%5B%5D=10&fixCategory%5B%5D=5，PHP端解析成数组后
+# 按值配对 fixCategoryRange{值}；写成 {'fixCategory': [...]} 会丢方括号导致筛选静默失效
+EXTRA_FORM_SETTLED = {
+    'fixCategory[]': ['10', '5'],
+    'fixCategoryRange10': 'inside',
+    'fixCategoryRange5': 'outside',
+}
+
+
+# 飞书多维表格定位（低利润通知表，可由env覆盖；app_token/table_id为表定位符非密钥）
+FEISHU_BITABLE_APP_TOKEN = 'T0KJbwfh8aPK4esrXyPcu0Ylnzc'
+FEISHU_BITABLE_TABLE_ID = 'tblP9DxeczFnE5qV'
+
+# tenant_access_token 进程内缓存（约2h有效，提前5分钟刷新；绝不打印token值）
+_FEISHU_TOKEN_CACHE = {'token': '', 'expire_at': 0.0}
+
+def _feishu_amount(log):
+    """订单金额呈现：{order_amount_f} {currency}"""
+    if log.order_amount_f is None:
+        return ''
+    return '{} {}'.format(log.order_amount_f,
+                          (log.currency or '').strip()).strip()
+
+
+def _account_feishu_uid(store_name):
+    """店铺账号名→账号负责人的飞书用户id。
+
+    匹配bonus账号表（Accounts）的帐号名称或账号昵称（名称优先），经账号
+    负责人（Manager）取登记的飞书用户id；匹配不到或未登记返回''（通知行
+    不写负责人列）。
+    """
+    name = (store_name or '').strip()
+    if not name:
+        return ''
+    for field in ('name', 'nick_name'):
+        for acc in Accounts.objects.filter(
+                **{field: name}).select_related('manager').order_by('id'):
+            uid = (acc.manager.feishu_user_id or '').strip() if acc.manager_id else ''
+            if uid:
+                return uid
+    return ''
+
+
+def _feishu_uid(log):
+    """负责人飞书用户id：日志快照优先，为空时按店铺名实时匹配（补发旧批次也能带上）。"""
+    return (log.feishu_user_id or '').strip() or _account_feishu_uid(log.store_name)
+
+
+def _feishu_link_count(log):
+    """链接通知次数：该单ItemID在本单之前已通知过的订单数。
+
+    同单多个ItemID取并集（同一订单只计一次）；'之前'按通知时间先后，
+    同一刻（同批次）按日志id先后累计；无ItemID返回''（不写该列）。
+    """
+    items = {i.strip() for i in (log.item_ids or '').split(',') if i.strip()}
+    if not items:
+        return ''
+    q = Q()
+    for i in items:
+        q |= Q(item_ids__contains=i)
+    count = 0
+    for other in MbNotifyLog.objects.filter(q).exclude(id=log.id).values(
+            'id', 'notified_time', 'item_ids'):
+        if other['notified_time'] > log.notified_time or (
+                other['notified_time'] == log.notified_time
+                and other['id'] > log.id):
+            continue  # 本单之后的通知不算
+        if items & {x.strip()
+                    for x in (other['item_ids'] or '').split(',') if x.strip()}:
+            count += 1
+    return count
+
+
+# 多维表格列名 -> 日志字段（列名须与飞书表头完全一致，含'利润 (元)'括号前空格）
+_FEISHU_FIELD_BUILDERS = {
+    '订单号': lambda log: log.order_number or '',
+    '店铺名称': lambda log: log.store_name or '',
+    '付款时间': lambda log: log.paid_time,
+    '订单金额': _feishu_amount,
+    'ItemID': lambda log: log.item_ids or '',
+    '链接通知次数': _feishu_link_count,
+    '利润 (元)': lambda log: log.profit_rmb,
+    '类型': lambda log: log.loss_type or '',
+    '通知时间': lambda log: log.notified_time,
+    '负责人': _feishu_uid,
+}
+
+
+def _feishu_env(key):
+    """读取飞书配置：env优先，缺时回读.env文件兜底。
+
+    web进程热重载不会重新执行settings的.env加载，运行中新增的配置
+    只存在于文件里，直接回读保证各进程行为一致。
+    """
+    val = os.environ.get(key, '')
+    if val:
+        return val
+    try:
+        with open(os.path.join(settings.BASE_DIR, '.env'),
+                  'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(key + '='):
+                    return line.split('=', 1)[1].strip()
+    except OSError:
+        pass
+    return ''
+
+
+def _feishu_tenant_token():
+    """获取飞书 tenant_access_token（缓存复用），凭据从env/.env读取。"""
+    cache = _FEISHU_TOKEN_CACHE
+    if cache['token'] and datetime.now().timestamp() < cache['expire_at']:
+        return cache['token']
+    app_id = _feishu_env('FEISHU_APP_ID')
+    app_secret = _feishu_env('FEISHU_APP_SECRET')
+    if not app_id or not app_secret:
+        raise RuntimeError('未配置FEISHU_APP_ID/FEISHU_APP_SECRET')
+    resp = requests.post(
+        'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
+        json={'app_id': app_id, 'app_secret': app_secret},
+        timeout=15)
+    data = resp.json()
+    if data.get('code') != 0:
+        raise RuntimeError('获取飞书token失败({}): {}'.format(
+            data.get('code'), data.get('msg')))
+    cache['token'] = data['tenant_access_token']
+    cache['expire_at'] = datetime.now().timestamp() + data.get('expire', 7200) - 300
+    return cache['token']
+
+
+def _feishu_field_types(token, app_token, table_id):
+    """拉取多维表格字段定义 {列名: 类型}，校验必需列齐全。
+
+    类型取飞书字段type：1文本 2数字 3单选 5日期等；日期/数字由写入端按类型序列化。
+    """
+    resp = requests.get(
+        'https://open.feishu.cn/open-apis/bitable/v1/apps/{}/tables/{}/fields'.format(
+            app_token, table_id),
+        headers={'Authorization': 'Bearer ' + token},
+        timeout=15)
+    data = resp.json()
+    if data.get('code') != 0:
+        raise RuntimeError('获取多维表格字段失败({}): {}'.format(
+            data.get('code'), data.get('msg')))
+    items = (data.get('data') or {}).get('items') or []
+    types = {it['field_name']: it['type'] for it in items if it.get('field_name')}
+    missing = [n for n in _FEISHU_FIELD_BUILDERS if n not in types]
+    if missing:
+        raise RuntimeError('多维表格缺少字段: {}'.format('、'.join(missing)))
+    return types
+
+
+def _feishu_number(value):
+    """转数字（'12.34 USD'类文本取首段），失败返回None跳过该格。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return float(str(value).split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def _feishu_uid_type(uid):
+    """人员id类型识别：ou_→open_id（飞书默认），on_→union_id，其余→user_id；
+    空id（该行无人员值）归open_id组，无类型约束。
+
+    user_id/union_id写入人员字段必须在URL带user_id_type参数，否则转换失败
+    (1254066 UserFieldConvFail)。
+    """
+    if not uid or uid.startswith('ou_'):
+        return 'open_id'
+    if uid.startswith('on_'):
+        return 'union_id'
+    return 'user_id'
+
+
+def _feishu_record(log, field_types):
+    """按多维表格实际字段类型序列化一行记录。
+
+    日期(5)→毫秒时间戳int；数字(2)→float；人员(11)→[{'id': 飞书用户id}]；
+    文本/单选→str（datetime格式化）；None/空串跳过。
+    """
+    fields = {}
+    for name, build in _FEISHU_FIELD_BUILDERS.items():
+        value = build(log)
+        if value is None or value == '':
+            continue
+        ftype = field_types[name]
+        if ftype == 5:  # 日期
+            if isinstance(value, datetime):
+                fields[name] = int(value.timestamp() * 1000)
+        elif ftype == 2:  # 数字
+            num = _feishu_number(value)
+            if num is not None:
+                fields[name] = num
+        elif ftype == 11:  # 人员
+            fields[name] = [{'id': str(value).strip()}]
+        elif isinstance(value, datetime):
+            fields[name] = value.strftime('%Y-%m-%d %H:%M:%S')
+        elif isinstance(value, (int, float)):
+            fields[name] = '{:g}'.format(value)
+        else:
+            fields[name] = value
+    return {'fields': fields}
+
+
+def send_feishu_low_profit_notify(batch):
+    """把本批次通知明细逐行写入飞书多维表格（records/batch_create，每批≤500行）。
+
+    列映射：订单号/店铺名称/付款时间/订单金额({order_amount_f} {currency})/ItemID/
+    链接通知次数（同ItemID在本单之前已通知过的订单数）/利润 (元)/类型/通知时间/
+    负责人（人员字段写[{'id': 飞书用户id}]，匹配不到不写），按各列实际字段类型
+    自动序列化。人员id按类型分组写入，user_id类自动带user_id_type=user_id查询参数
+    （open_id为飞书默认）。
+    成功置 batch.notify_status='sent'，失败置 'failed' 并记录 notify_message 供补发；
+    无新通知明细时跳过发送（notify_status 保持 'logged'）。
+    """
+    logs = list(batch.logs.order_by('paid_time', 'id'))
+    if not logs:
+        return
+    try:
+        app_token = _feishu_env('FEISHU_BITABLE_APP_TOKEN') or FEISHU_BITABLE_APP_TOKEN
+        table_id = _feishu_env('FEISHU_BITABLE_TABLE_ID') or FEISHU_BITABLE_TABLE_ID
+        token = _feishu_tenant_token()
+        field_types = _feishu_field_types(token, app_token, table_id)
+        records = [_feishu_record(log, field_types) for log in logs]
+        records = [r for r in records if r['fields']]
+        # 人员id按类型分组写入：user_id/union_id必须带user_id_type查询参数，
+        # 否则人员字段转换失败(1254066 UserFieldConvFail)；混排时分组各写一次
+        groups = {'open_id': [], 'union_id': [], 'user_id': []}
+        for r in records:
+            person = r['fields'].get('负责人')
+            uid = (person[0].get('id', '')
+                   if isinstance(person, list) and person else '')
+            groups[_feishu_uid_type(uid)].append(r)
+        for uid_type in ('open_id', 'union_id', 'user_id'):
+            group = groups[uid_type]
+            for i in range(0, len(group), 500):
+                resp = requests.post(
+                    'https://open.feishu.cn/open-apis/bitable/v1/apps/{}/tables/{}/records/batch_create?user_id_type={}'.format(
+                        app_token, table_id, uid_type),
+                    headers={'Authorization': 'Bearer ' + token,
+                             'Content-Type': 'application/json'},
+                    json={'records': group[i:i + 500]},
+                    timeout=30)
+                data = resp.json()
+                if data.get('code') != 0:
+                    raise RuntimeError('飞书写入记录失败({}): {}'.format(
+                        data.get('code'), data.get('msg')))
+        batch.notify_status = 'sent'
+        batch.notify_message = '飞书写入{}条记录'.format(len(records))
+    except Exception as e:
+        batch.notify_status = 'failed'
+        batch.notify_message = str(e)[:500]
+    batch.save(update_fields=['notify_status', 'notify_message'])
+
+
+@shared_task
+def sync_low_profit_orders(start_time=None, end_time=None):
+    """抓取马帮已结算运费订单并检查利润，亏本/低利润记录通知日志。
+
+    start_time/end_time: 可选覆盖抓取窗口（'YYYY-MM-DD HH:MM:SS'），供手动测试；
+    不传则按配置 fetch_days 计算：fetch_days天前00:00:00 ~ 今天23:59:59。
+
+    统计口径：loss_count/low_profit_count 为命中数（窗口内全部亏本/低利润订单，
+    含已通知过的）；notified_count 为本次新通知数（写入日志的订单，已通知过的去重跳过）。
+    重发订单（is_resent）不计不通知（必然亏本，抓取端 fixCategory[]=5 已排除）。
+    """
+    config = MbNotifyConfig.get_solo()
+    if not start_time or not end_time:
+        today = datetime.now()
+        start_dt = (today - timedelta(days=config.fetch_days)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        end_dt = today.replace(hour=23, minute=59, second=59, microsecond=0)
+        start_time = start_dt.strftime('%Y-%m-%d %H:%M:%S')
+        end_time = end_dt.strftime('%Y-%m-%d %H:%M:%S')
+
+    batch_id = 'MBN-{}-{}'.format(datetime.now().strftime('%Y%m%d%H%M%S'),
+                                  uuid.uuid4().hex[:6])
+    result = get_mb_orders(start_time, end_time, extra_form=EXTRA_FORM_SETTLED)
+
+    # 每批次留痕（0命中/抓取失败也记录）
+    batch = MbNotifyBatch.objects.create(
+        batch_id=batch_id,
+        fetch_days=config.fetch_days,
+        profit_threshold=config.profit_threshold,
+        start_time=robust_time_parse(start_time),
+        end_time=robust_time_parse(end_time),
+        fetch_status=result.get('status', 'error'),
+        fetch_message=(result.get('message') or '')[:500],
+        total_fetched=len(result.get('order_ids') or []))
+    if result.get('status') != 'success':
+        return {'status': 'error', 'batch_id': batch_id,
+                'message': result.get('message')}
+
+    threshold = config.profit_threshold
+    now = datetime.now()
+    loss_count = 0  # 命中亏本数（含已通知过的，命中口径）
+    low_count = 0  # 命中低利润数（含已通知过的，命中口径）
+    notified_count = 0  # 本次新通知数
+    db_ids = result.get('order_ids') or []
+    # 分批锁定候选行、同事务标记+写日志，防止并发重复通知（IN过长分批1000）
+    for i in range(0, len(db_ids), 1000):
+        chunk = db_ids[i:i + 1000]
+        with transaction.atomic():
+            hits = list(Orders.objects.select_for_update().filter(
+                id__in=chunk,
+                profit_rmb__lt=threshold).exclude(
+                    is_resent=True).values(  # 双保险：重发订单不计不通知（防抓取端筛选静默失效）
+                    'id', 'order_number', 'store_name', 'paid_time',
+                    'order_price_f', 'currency', 'profit_rmb', 'is_notified'))
+            for r in hits:
+                if (r['profit_rmb'] or 0) < 0:
+                    loss_count += 1
+                else:
+                    low_count += 1
+            rows = [r for r in hits if not r['is_notified']]  # 去重：已通知过的跳过
+            if not rows:
+                continue
+            Orders.objects.filter(id__in=[r['id'] for r in rows]).update(
+                is_notified=True, notified_time=now)
+            # 收集命中订单的ItemID（多个去重后逗号分隔）
+            item_map = {}
+            for oid, iid in OrderItems.objects.filter(
+                    order_id__in=[r['id'] for r in rows]).values_list(
+                        'order_id', 'item_id').order_by('id'):
+                if not iid:
+                    continue
+                bucket = item_map.setdefault(oid, [])
+                if iid not in bucket:
+                    bucket.append(iid)
+            for r in rows:
+                notified_count += 1
+                MbNotifyLog.objects.create(
+                    batch=batch,
+                    order_id=r['id'],
+                    order_number=r['order_number'] or '',
+                    store_name=r['store_name'],
+                    feishu_user_id=_account_feishu_uid(r['store_name']) or None,
+                    paid_time=r['paid_time'],
+                    order_amount_f=r['order_price_f'],
+                    currency=r['currency'],
+                    item_ids=','.join(item_map.get(r['id'], [])) or None,
+                    profit_rmb=r['profit_rmb'],
+                    loss_type='亏本' if (r['profit_rmb'] or 0) < 0 else '低利润',
+                    notified_time=now)
+
+    batch.loss_count = loss_count
+    batch.low_profit_count = low_count
+    batch.notified_count = notified_count
+    batch.save()
+
+    send_feishu_low_profit_notify(batch)  # 写入飞书多维表格，成败记入 notify_status/notify_message
+
+    return {
+        'status': 'success',
+        'batch_id': batch_id,
+        'start_time': start_time,
+        'end_time': end_time,
+        'total_fetched': batch.total_fetched,
+        'notified_count': batch.notified_count,
+        'loss_count': loss_count,
+        'low_profit_count': low_count,
+        'message': '抓取 {} 单，命中 {} 单（亏本 {}，低利润 {}），本次新通知 {} 单'.format(
+            batch.total_fetched, loss_count + low_count, loss_count, low_count,
+            notified_count),
+    }

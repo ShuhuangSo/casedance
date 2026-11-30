@@ -45,9 +45,9 @@ class AccountBonusAdmin(admin.ModelAdmin):
 
 @admin.register(Accounts)
 class AccountsAdmin(admin.ModelAdmin):
-    list_display = ['type', 'name', 'site', 'is_active']
+    list_display = ['type', 'name', 'nick_name', 'site', 'is_active']
     list_filter = ['is_active']
-    search_fields = ['name']
+    search_fields = ['name', 'nick_name']
 
 
 @admin.register(MonthList)

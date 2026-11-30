@@ -27,9 +27,11 @@ class BadRequest(APIException):
 
 from casedance.celery import app as celery_app
 from mercado.models import ShippingAreaCode, ShippingPrice
-from mbapi.models import Orders, OrderItems
+from mbapi.models import MbNotifyBatch, MbNotifyConfig, MbNotifyLog, Orders, OrderItems
 from mbapi.tasks import (get_orders_task, get_day_orders_report_task,
-                         get_week_orders_report_task, execute_query_dict)
+                         get_week_orders_report_task, execute_query_dict,
+                         send_feishu_low_profit_notify,
+                         sync_low_profit_orders)
 from mbapi.tracking import (TRACK_BATCH_SIZE, UBI_SHIPPING_METHODS,
                             TrackingError, empty_result, format_events,
                             format_result, ubi_track)
@@ -611,6 +613,195 @@ class GetTrackingDetailView(APIView):
         for result, evs in zip(results, events_all):
             result['events'] = format_events(evs)
         return Response({'results': results})
+
+
+class NotifySettingsView(APIView):
+    """低利润通知设置查询/更新（单例：抓取天数、低利润阈值）"""
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        config = MbNotifyConfig.get_solo()
+        return Response({
+            'fetch_days': config.fetch_days,
+            'profit_threshold': config.profit_threshold,
+            'updated_at': config.updated_at,
+        })
+
+    def post(self, request):
+        body = request.data if isinstance(request.data, dict) else {}
+        config = MbNotifyConfig.get_solo()
+        updated = False
+        if 'fetch_days' in body:
+            try:
+                days = int(body['fetch_days'])
+            except (TypeError, ValueError):
+                raise BadRequest('fetch_days必须为1-365的整数')
+            if not 1 <= days <= 365:
+                raise BadRequest('fetch_days必须为1-365的整数')
+            config.fetch_days = days
+            updated = True
+        if 'profit_threshold' in body:
+            try:
+                threshold = float(body['profit_threshold'])
+            except (TypeError, ValueError):
+                raise BadRequest('profit_threshold必须为不小于0的数值')
+            if threshold < 0:
+                raise BadRequest('profit_threshold必须为不小于0的数值')
+            config.profit_threshold = threshold
+            updated = True
+        if not updated:
+            raise BadRequest('必须提供fetch_days或profit_threshold参数')
+        config.save()
+        return Response({
+            'fetch_days': config.fetch_days,
+            'profit_threshold': config.profit_threshold,
+            'updated_at': config.updated_at,
+        })
+
+
+class NotifyLogsView(APIView):
+    """低利润通知日志查询：无batch_id查批次列表，带batch_id查批次明细"""
+    authentication_classes = []
+    permission_classes = []
+
+    @staticmethod
+    def _parse_dt(value, field):
+        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+        raise BadRequest(f'{field}时间格式错误，应为YYYY-MM-DD HH:MM:SS')
+
+    def get(self, request):
+        try:
+            page = int(request.query_params.get('page', 1))
+            page_size = int(request.query_params.get('page_size', 20))
+        except (TypeError, ValueError):
+            raise BadRequest('page/page_size必须为整数')
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+
+        batch_id = request.query_params.get('batch_id')
+        if batch_id:
+            # 明细模式：查批次内逐单通知快照
+            batch = MbNotifyBatch.objects.filter(batch_id=batch_id).first()
+            if not batch:
+                raise BadRequest('批次不存在')
+            logs = MbNotifyLog.objects.filter(batch=batch)
+            loss_type = request.query_params.get('loss_type')
+            if loss_type:
+                if loss_type not in ('亏本', '低利润'):
+                    raise BadRequest("loss_type仅支持'亏本'或'低利润'")
+                logs = logs.filter(loss_type=loss_type)
+            logs = logs.order_by('paid_time', 'id')
+            total = logs.count()
+            start = (page - 1) * page_size
+            results = [{
+                'order_number': log.order_number,
+                'store_name': log.store_name,
+                'feishu_user_id': log.feishu_user_id,
+                'paid_time': log.paid_time,
+                'order_amount_f': log.order_amount_f,
+                'currency': log.currency,
+                'item_ids': log.item_ids,
+                'profit_rmb': log.profit_rmb,
+                'loss_type': log.loss_type,
+                'notified_time': log.notified_time,
+            } for log in logs[start:start + page_size]]
+            return Response({
+                'total': total,
+                'page': page,
+                'page_size': page_size,
+                'batch_id': batch_id,
+                'results': results,
+            })
+
+        # 批次列表模式
+        batches = MbNotifyBatch.objects.all()
+        start_time = request.query_params.get('start_time')
+        end_time = request.query_params.get('end_time')
+        if start_time:
+            batches = batches.filter(
+                created_at__gte=self._parse_dt(start_time, 'start_time'))
+        if end_time:
+            end_dt = self._parse_dt(end_time, 'end_time')
+            if len(end_time.strip()) <= 10:  # 只给日期时覆盖整天
+                end_dt = end_dt.replace(hour=23, minute=59, second=59)
+            batches = batches.filter(created_at__lte=end_dt)
+        notify_status = request.query_params.get('notify_status')
+        if notify_status:
+            batches = batches.filter(notify_status=notify_status)
+        batches = batches.order_by('-created_at')
+        total = batches.count()
+        start = (page - 1) * page_size
+        results = [{
+            'batch_id': b.batch_id,
+            'created_at': b.created_at,
+            'start_time': b.start_time,
+            'end_time': b.end_time,
+            'fetch_days': b.fetch_days,
+            'profit_threshold': b.profit_threshold,
+            'fetch_status': b.fetch_status,
+            'fetch_message': b.fetch_message,
+            'total_fetched': b.total_fetched,
+            'notified_count': b.notified_count,
+            'loss_count': b.loss_count,
+            'low_profit_count': b.low_profit_count,
+            'notify_status': b.notify_status,
+            'notify_message': b.notify_message,
+        } for b in batches[start:start + page_size]]
+        return Response({
+            'total': total,
+            'page': page,
+            'page_size': page_size,
+            'results': results,
+        })
+
+
+class SyncLowProfitOrdersView(APIView):
+    """手动触发低利润检查通知（测试用），结果经 /mb/result/<task_id> 查询"""
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        body = request.data if isinstance(request.data, dict) else {}
+        start_time = body.get('start_time')
+        end_time = body.get('end_time')
+        if bool(start_time) != bool(end_time):
+            raise BadRequest('start_time和end_time必须同时提供')
+        task = sync_low_profit_orders.delay(start_time, end_time)
+        return Response({'status': 'started', 'task_id': task.id})
+
+
+class NotifyResendView(APIView):
+    """重发飞书通知（批次发送失败后补发），同步执行并返回发送结果。
+
+    已发送成功（sent）的批次不允许重发，避免多维表格出现重复行。
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        body = request.data if isinstance(request.data, dict) else {}
+        batch_id = (body.get('batch_id') or '').strip()
+        if not batch_id:
+            raise BadRequest('batch_id必填')
+        batch = MbNotifyBatch.objects.filter(batch_id=batch_id).first()
+        if not batch:
+            raise BadRequest('批次不存在')
+        if batch.notify_status == 'sent':
+            raise BadRequest('该批次已发送成功，无需重发')
+        if not batch.logs.exists():
+            raise BadRequest('该批次无通知明细，无法发送')
+        send_feishu_low_profit_notify(batch)
+        batch.refresh_from_db()
+        return Response({
+            'batch_id': batch_id,
+            'notify_status': batch.notify_status,
+            'notify_message': batch.notify_message,
+        })
 
 
 # ====================== /logistic/ 端点 ======================

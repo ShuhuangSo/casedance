@@ -37,6 +37,7 @@ SID_RE = re.compile(r'[?&]sessionId=([^&#]+)', re.I)
 UBI_SHIPPING_METHODS = {
     'CN-AU F4H PRO',
     'CN-AU F4HB PRO',
+    'CN-AU Super Economy Service PRO BAT',
     'CN-AU Super Economy Service PRO GEN',
     'CN-WW Direct Injection PRO-Built-in Battery',
     'CN-WW Direct Injection PRO-General',

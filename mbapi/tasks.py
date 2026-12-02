@@ -167,36 +167,50 @@ def get_mb_orders(start_time, end_time, extra_form=None):
         for order in iter_orders():
             id_list.append(order['id'])
             total_num += 1
-            # 物流信息
+            # 物流信息：渠道值在 p.logisticsChannelText 的 title/文本里，
+            # 形如 '澳邮信封件ZMAU-L【中通国际】'（完整保存含【】部分）；
+            # 注意不能取第一个 <p>——那是"平台送达时间"提示段
             carrier_name = ''
             carrier_company = ''
             cansend1logisticsHtml = order['cansend1logisticsHtml']
             soup = BeautifulSoup(cansend1logisticsHtml, _BS_PARSER)
-            p_tag = soup.find('p')
+            p_tag = soup.find('p', class_='logisticsChannelText')
             if p_tag:
-                text = p_tag.get_text()
-                if text != '物流渠道未选择':
-                    parts = text.split('[')
-                    carrier_name = parts[0]
-                    if len(parts) > 1:
-                        carrier_company = parts[1].replace(']', '')
+                text = (p_tag.get('title') or p_tag.get_text()).strip()
+                if text and text != '物流渠道未选择':
+                    carrier_name = text
 
             od = Orders.objects.filter(order_number=order['platformOrderId']
                                        ).first()
             mark_update = False  # 标记是否已更新订单
             if od:
                 db_ids.append(od.id)  # 收集本批处理的订单（供低利润检查）
-                # 刷新利润字段：已结算运费后抓取的利润比建库时更准确；
-                # 空值/解析失败保留原值，值有变化才保存（不影响更新计数）
+                # 刷新利润/运费成本字段：已结算运费后抓取的利润、发货一段时间后
+                # 更新的实际运费成本都比建库时更准确；空值/解析失败保留原值，
+                # 值有变化才保存（不影响更新计数）
                 new_vals = {}
                 for src, dst in (('profit', 'profit_rmb'),
                                  ('profit_original', 'profit_f'),
-                                 ('profit_rate', 'margin')):
+                                 ('shippingCost', 'postage_out_rmb')):
                     if order.get(src):
                         try:
-                            new_vals[dst] = float(order[src].replace(',', ''))
+                            new_vals[dst] = float(
+                                order[src].replace('RMB', '').replace(',', ''))
                         except ValueError:
                             pass
+                # 退款标记随每次抓取刷新：马帮isRefund为字符串'1'/'2'（'1'=已退款/作废，
+                # 兼容int 1），原 == 1 比较字符串永远为False导致抓不到
+                if 'isRefund' in order:
+                    new_vals['is_refund'] = str(
+                        order['isRefund']).strip() == '1'
+                # 利润/支出运费更新后利润率同步重算：利润RMB/订单总价RMB*100
+                # （本地按RMB口径计算，不采用马帮profit_rate，避免其不随运费回填更新）
+                if ('profit_rmb' in new_vals
+                        or 'postage_out_rmb' in new_vals) and od.order_price_rmb:
+                    profit_now = new_vals.get('profit_rmb', od.profit_rmb)
+                    if profit_now is not None:
+                        new_vals['margin'] = round(
+                            100.0 * profit_now / od.order_price_rmb, 2)
                 if any(getattr(od, k) != v for k, v in new_vals.items()):
                     for k, v in new_vals.items():
                         setattr(od, k, v)
@@ -232,11 +246,9 @@ def get_mb_orders(start_time, end_time, extra_form=None):
                     od.is_change_confirm = True  # 变更是否确认
                     od.save()
                     mark_update = True
-                # 仅订单状态变化
+                # 仅订单状态变化（退款标记已在上方随每次抓取刷新）
                 if od.order_status != order['showOrderStatusText']:
                     od.order_status = order['showOrderStatusText']
-                    od.is_refund = True if order[
-                        'isRefund'] == 1 else False  # 是否退款
                     od.save()
                     mark_update = True
                 # 仅物流信息变化
@@ -254,7 +266,8 @@ def get_mb_orders(start_time, end_time, extra_form=None):
             orders = Orders()
             # 订单基础信息
             orders.order_id = order['id']  # 订单ID（系统内部）
-            orders.is_refund = True if order['isRefund'] == 1 else False  # 是否退款
+            # 是否退款：马帮isRefund为字符串'1'/'2'（'1'=已退款/作废），兼容int 1
+            orders.is_refund = str(order.get('isRefund', '')).strip() == '1'
             orders.order_number = order['platformOrderId']  # 平台订单号
             orders.platform_number = order['salesRecordNumber']  # 销售记录号
             orders.platform_status = order['platform_order_status']  # 平台订单状态
@@ -339,7 +352,13 @@ def get_mb_orders(start_time, end_time, extra_form=None):
             orders.profit_f = float(order['profit_original'].replace(
                 ',', '')) if order['profit_original'] else 0.0  # 利润(外币)
 
-            orders.margin = order['profit_rate']  # 利润率
+            # 利润率：利润RMB/订单总价RMB*100（本地按RMB口径计算，与刷新逻辑一致）；
+            # 无利润或无总价时回退马帮profit_rate
+            if order['profit'] and orders.order_price_rmb:
+                orders.margin = round(
+                    100.0 * orders.profit_rmb / orders.order_price_rmb, 2)
+            else:
+                orders.margin = order['profit_rate']  # 利润率
 
             # 平台备注
             orders.platform_note = order['buyerMessageText'][:500] if order[

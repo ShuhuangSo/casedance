@@ -13,6 +13,7 @@ import re
 import openpyxl
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from rest_framework import status
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.response import Response
@@ -42,6 +43,16 @@ _ALLOWED_SQL_TABLES = ('orders', 'items')
 
 
 # ====================== 公共辅助 ======================
+
+def parse_dt(value, field):
+    """解析查询参数时间（支持到日/到分/到秒），失败抛400"""
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    raise BadRequest(f'{field}时间格式错误，应为YYYY-MM-DD HH:MM:SS')
+
 
 def calc_post_price(area, weight, carrier_code):
     """
@@ -116,47 +127,161 @@ def check_sql_allowed(raw_sql):
 
 # ====================== /mb/ 端点 ======================
 
+def serialize_order_item(it):
+    """订单商品全量字段"""
+    return {
+        'id': it.id,
+        'sku': it.sku,
+        'item_name': it.item_name,
+        'item_qty': it.item_qty,
+        'image_url': it.image_url,
+        'platform_property': it.platform_property,
+        'item_id': it.item_id,
+        'item_url': it.item_url,
+        'item_cost': it.item_cost,
+    }
+
+
+def serialize_order(o):
+    """订单全量字段（含商品明细），时间统一YYYY-MM-DD HH:MM:SS"""
+    def fmt_dt(dt):
+        return dt.strftime('%Y-%m-%d %H:%M:%S') if dt else None
+
+    return {
+        'id': o.id,
+        'order_number': o.order_number,
+        'is_refund': o.is_refund,
+        'is_change_confirm': o.is_change_confirm,
+        'order_id': o.order_id,
+        'platform_number': o.platform_number,
+        'platform_status': o.platform_status,
+        'order_note': o.order_note,
+        'paid_time': fmt_dt(o.paid_time),
+        'order_sent_time': fmt_dt(o.order_sent_time),
+        'create_time': fmt_dt(o.create_time),
+        'carrier_company': o.carrier_company,
+        'carrier_name': o.carrier_name,
+        'selected_carrier': o.selected_carrier,
+        'tracking_number': o.tracking_number,
+        'country_code': o.country_code,
+        'store_name': o.store_name,
+        'platform': o.platform,
+        'order_weight': o.order_weight,
+        'sku_total_qty': o.sku_total_qty,
+        'order_status': o.order_status,
+        'is_resent': o.is_resent,
+        'resent_reason': o.resent_reason,
+        'resent_sn': o.resent_sn,
+        'buyer_id': o.buyer_id,
+        'buyer_name': o.buyer_name,
+        'phone': o.phone,
+        'country': o.country,
+        'state': o.state,
+        'city': o.city,
+        'post_code': o.post_code,
+        'address': o.address,
+        'email': o.email,
+        'postage_in_f': o.postage_in_f,
+        'postage_in_rmb': o.postage_in_rmb,
+        'postage_out_rmb': o.postage_out_rmb,
+        'platform_fee_f': o.platform_fee_f,
+        'order_price_f': o.order_price_f,
+        'order_price_rmb': o.order_price_rmb,
+        'product_cost': o.product_cost,
+        'currency': o.currency,
+        'platform_fee_rmb': o.platform_fee_rmb,
+        'profit_rmb': o.profit_rmb,
+        'profit_f': o.profit_f,
+        'margin': o.margin,
+        'ad_fee_f': o.ad_fee_f,
+        'ad_fee_rmb': o.ad_fee_rmb,
+        'ex_rate': o.ex_rate,
+        'transaction_id': o.transaction_id,
+        'platform_note': o.platform_note,
+        'is_notified': o.is_notified,
+        'notified_time': fmt_dt(o.notified_time),
+        'order_items': [serialize_order_item(it) for it in o.order_items.all()],
+    }
+
+
 class AllOrdersView(APIView):
-    """获取订单数据100条"""
+    """订单列表：分页全量返回，支持时间范围/精确过滤/模糊搜索/布尔与利润区间过滤"""
     authentication_classes = []
     permission_classes = []
 
     def get(self, request):
-        orders = Orders.objects.prefetch_related('order_items').order_by(
-            '-paid_time')[:100]
-        result = []
-        for o in orders:
-            order_items = [{
-                'sku': it.sku,
-                'item_name': it.item_name,
-                'item_qty': it.item_qty,
-                'image_url': it.image_url,
-                'platform_property': it.platform_property,
-                'item_id': it.item_id,
-                'item_url': it.item_url
-            } for it in o.order_items.all()]
-            result.append({
-                'order_number':
-                o.order_number,
-                'paid_time':
-                o.paid_time.strftime("%Y-%m-%d %H:%M:%S")
-                if o.paid_time else None,
-                'platform':
-                o.platform,
-                'store_name':
-                o.store_name,
-                'carrier_name':
-                o.carrier_name,
-                'order_status':
-                o.order_status,
-                'currency':
-                o.currency,
-                'order_price_f':
-                o.order_price_f,
-                'order_items':
-                order_items
-            })
-        return Response(result)
+        try:
+            page = int(request.query_params.get('page', 1))
+            page_size = int(request.query_params.get('page_size', 50))
+        except (TypeError, ValueError):
+            raise BadRequest('page/page_size必须为整数')
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 500)
+
+        qs = Orders.objects.prefetch_related('order_items')
+        # 付款时间范围（只给日期时结束日覆盖整天）
+        start_time = request.query_params.get('start_time')
+        if start_time:
+            qs = qs.filter(paid_time__gte=parse_dt(start_time, 'start_time'))
+        end_time = request.query_params.get('end_time')
+        if end_time:
+            end_dt = parse_dt(end_time, 'end_time')
+            if len(end_time.strip()) <= 10:  # 只给日期时覆盖整天
+                end_dt = end_dt.replace(hour=23, minute=59, second=59)
+            qs = qs.filter(paid_time__lte=end_dt)
+        # 精确过滤
+        for param in ('store_name', 'platform', 'order_status'):
+            value = request.query_params.get(param)
+            if value:
+                qs = qs.filter(**{param: value})
+        # 模糊搜索
+        order_number = request.query_params.get('order_number')
+        if order_number:
+            qs = qs.filter(order_number__icontains=order_number)
+        tracking_number = request.query_params.get('tracking_number')
+        if tracking_number:
+            qs = qs.filter(tracking_number__icontains=tracking_number)
+        keyword = request.query_params.get('keyword')
+        if keyword:
+            qs = qs.filter(Q(order_number__icontains=keyword)
+                           | Q(platform_number__icontains=keyword)
+                           | Q(tracking_number__icontains=keyword)
+                           | Q(buyer_name__icontains=keyword)
+                           | Q(order_id__icontains=keyword))
+        # 布尔过滤（1/0）
+        for param in ('is_refund', 'is_resent', 'is_notified'):
+            raw = request.query_params.get(param)
+            if raw is None or raw == '':
+                continue
+            if raw in ('1', 'true', 'True'):
+                qs = qs.filter(**{param: True})
+            elif raw in ('0', 'false', 'False'):
+                qs = qs.filter(**{param: False})
+            else:
+                raise BadRequest(param + '仅支持1/0')
+        # 利润区间（profit_rmb为NULL的订单被排除）
+        profit_min = request.query_params.get('profit_min')
+        if profit_min:
+            try:
+                qs = qs.filter(profit_rmb__gte=float(profit_min))
+            except ValueError:
+                raise BadRequest('profit_min必须为数字')
+        profit_max = request.query_params.get('profit_max')
+        if profit_max:
+            try:
+                qs = qs.filter(profit_rmb__lte=float(profit_max))
+            except ValueError:
+                raise BadRequest('profit_max必须为数字')
+
+        qs = qs.order_by('-paid_time', '-id')
+        total = qs.count()
+        start = (page - 1) * page_size
+        return Response({
+            'total': total,
+            'page': page,
+            'page_size': page_size,
+            'results': [serialize_order(o) for o in qs[start:start + page_size]],
+        })
 
 
 class SqlQueryView(APIView):
@@ -665,15 +790,6 @@ class NotifyLogsView(APIView):
     authentication_classes = []
     permission_classes = []
 
-    @staticmethod
-    def _parse_dt(value, field):
-        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
-            try:
-                return datetime.strptime(value, fmt)
-            except ValueError:
-                continue
-        raise BadRequest(f'{field}时间格式错误，应为YYYY-MM-DD HH:MM:SS')
-
     def get(self, request):
         try:
             page = int(request.query_params.get('page', 1))
@@ -724,9 +840,9 @@ class NotifyLogsView(APIView):
         end_time = request.query_params.get('end_time')
         if start_time:
             batches = batches.filter(
-                created_at__gte=self._parse_dt(start_time, 'start_time'))
+                created_at__gte=parse_dt(start_time, 'start_time'))
         if end_time:
-            end_dt = self._parse_dt(end_time, 'end_time')
+            end_dt = parse_dt(end_time, 'end_time')
             if len(end_time.strip()) <= 10:  # 只给日期时覆盖整天
                 end_dt = end_dt.replace(hour=23, minute=59, second=59)
             batches = batches.filter(created_at__lte=end_dt)

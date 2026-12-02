@@ -35,3 +35,6 @@ media/
 superbed.md
 new.xlsx
 old.xlsx
+
+# 接口开发文档（本地交付前端，不入库）
+docs/

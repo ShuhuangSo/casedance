@@ -248,6 +248,13 @@ class AllOrdersView(APIView):
                            | Q(tracking_number__icontains=keyword)
                            | Q(buyer_name__icontains=keyword)
                            | Q(order_id__icontains=keyword))
+        # 商品编号搜索：命中订单商品明细中任一商品即返回该订单
+        # （子查询过滤，多商品命中不产生重复订单）
+        item_id = request.query_params.get('item_id')
+        if item_id:
+            order_ids = OrderItems.objects.filter(
+                item_id__icontains=item_id).values_list('order', flat=True)
+            qs = qs.filter(id__in=order_ids)
         # 布尔过滤（1/0）
         for param in ('is_refund', 'is_resent', 'is_notified'):
             raw = request.query_params.get(param)

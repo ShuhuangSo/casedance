@@ -12,7 +12,7 @@ from django.conf import settings
 from django.db import connection, transaction
 from django.db.models import Count, Q
 
-from bonus.models import Accounts
+from bonus.models import Accounts, Manager
 from mbapi.models import MbNotifyBatch, MbNotifyConfig, MbNotifyLog, OrderItems, Orders
 from mbapi.utils import load_config
 
@@ -1165,6 +1165,73 @@ def _feishu_uid(log):
     return (log.feishu_user_id or '').strip() or _account_feishu_uid(log.store_name)
 
 
+def _manager_display_name(store_name):
+    """店铺账号名→负责人姓名（Manager.name）。
+
+    匹配bonus账号表（Accounts）的帐号名称或账号昵称（名称优先），取账号
+    负责人登记的姓名；匹配不到或未登记姓名返回''。
+    """
+    name = (store_name or '').strip()
+    if not name:
+        return ''
+    for field in ('name', 'nick_name'):
+        for acc in Accounts.objects.filter(
+                **{field: name}).select_related('manager').order_by('id'):
+            mgr_name = (acc.manager.name or '').strip() if acc.manager_id else ''
+            if mgr_name:
+                return mgr_name
+    return ''
+
+
+def _notify_person(log):
+    """日志→(分组键, 显示名)，供群机器人统计分组。
+
+    店铺匹配到负责人姓名则以姓名作分组键与显示名；否则有飞书uid则
+    (uid, uid)独立分组；都没有归('未匹配', '未匹配负责人')。
+    """
+    name = _manager_display_name(log.store_name)
+    if name:
+        return name, name
+    uid = _feishu_uid(log)
+    if uid:
+        return uid, uid
+    return '未匹配', '未匹配负责人'
+
+
+def _notify_stats_text(logs):
+    """本批次通知日志→群机器人统计文本（负责人→需要跟进订单数）。
+
+    口径：本次写入的订单，一单计1；同负责人多店铺合并计数；行按数量
+    降序、同数按名称升序；表头日期取首条通知时间；尾行亏本/低利润按
+    loss_type计数。格式（已批准样例）：
+    【低利润订单跟进】2026-12-03 批次共 5 单
+    张三：3 单
+    李四：1 单
+    未匹配负责人：1 单
+    （亏本 2 单，低利润 3 单）
+    """
+    if not logs:
+        return ''
+    groups = {}
+    for log in logs:
+        key, display = _notify_person(log)
+        if key in groups:
+            groups[key][1] += 1
+        else:
+            groups[key] = [display, 1]
+    # 未匹配组固定垫底，其余按数量降序、同数按显示名升序（对齐已批准样例）
+    rows = sorted(groups.items(),
+                  key=lambda kv: (kv[0] == '未匹配', -kv[1][1], kv[1][0]))
+    loss = sum(1 for log in logs if log.loss_type == '亏本')
+    low = sum(1 for log in logs if log.loss_type == '低利润')
+    lines = ['【低利润订单跟进】{} 批次共 {} 单'.format(
+        logs[0].notified_time.strftime('%Y-%m-%d'), len(logs))]
+    for _, (display, count) in rows:
+        lines.append('{}：{} 单'.format(display, count))
+    lines.append('（亏本 {} 单，低利润 {} 单）'.format(loss, low))
+    return '\n'.join(lines)
+
+
 def _feishu_link_count(log):
     """链接通知次数：该单ItemID在本单之前已通知过的订单数。
 
@@ -1326,6 +1393,184 @@ def _feishu_record(log, field_types):
     return {'fields': fields}
 
 
+def send_feishu_bot_summary(logs):
+    """把本批次通知统计（负责人→需要跟进订单数）推送到飞书群机器人。
+
+    口径：logs为本批次写入的通知日志（一单一行，一单计1）。webhook从
+    env/.env读FEISHU_BOT_WEBHOOK；未配置或logs为空跳过发送。
+    返回追加到notify_message的说明：跳过返回''，成功返回'机器人已推送
+    统计'，失败返回'机器人推送失败: ...'；任何异常不外抛（webhook成败
+    不影响多维表格写入与批次sent状态）。绝不把webhook地址写入返回说明
+    （含requests异常串，只留异常类型）。
+    """
+    if not logs:
+        return ''
+    try:
+        # 统计生成/读取也放try内：任何异常都不外抛，避免写入成功后
+        # 批次被误标failed导致补发重复写表
+        webhook = _feishu_env('FEISHU_BOT_WEBHOOK')
+        if not webhook:
+            return ''
+        text = _notify_stats_text(logs)
+        resp = requests.post(
+            webhook,
+            json={'msg_type': 'text', 'content': {'text': text}},
+            timeout=15)
+        data = resp.json()
+        for key in ('code', 'StatusCode'):
+            val = data.get(key)
+            if val is not None and val != 0:
+                return '机器人推送失败: 飞书返回({}): {}'.format(
+                    val, data.get('msg') or data.get('StatusMessage') or '')
+        return '机器人已推送统计'
+    except requests.exceptions.RequestException as e:
+        # 异常串可能带webhook地址，只留异常类型，绝不外泄webhook
+        return '机器人推送失败: 请求异常({})'.format(e.__class__.__name__)
+    except Exception as e:
+        return '机器人推送失败: {}'.format(str(e))
+
+
+def _feishu_unfollowed_records(token, app_token, table_id):
+    """拉取多维表格「跟进情况」未勾选(非True)的行，返回[fields字典, ...]。
+
+    用 records/search 服务端筛选，只取未跟进行+跟进情况/负责人两列，避免全表
+    读取随数据量变慢（716行实测全表53s vs 筛选后1-2s）。
+    筛选口径：复选框 is false —— 探测实测与「非True」一致（is true 641 +
+    is false 75 = 716 全表对账；未勾选行该字段返回缺失/False，本地仍按
+    「is not True」兜底复核）。飞书复选框不支持isEmpty/isNot（报InvalidFilter）。
+    分页：page_size=500跟page_token翻到底；API返回code!=0抛RuntimeError。
+    has_more为真但page_token为空时防御性终止，防止死循环。
+    """
+    rows = []
+    page_token = ''
+    while True:
+        params = {'page_size': 500}
+        if page_token:
+            params['page_token'] = page_token
+        resp = requests.post(
+            'https://open.feishu.cn/open-apis/bitable/v1/apps/{}/tables/{}/records/search'.format(
+                app_token, table_id),
+            headers={'Authorization': 'Bearer ' + token},
+            params=params,
+            json={
+                'field_names': ['跟进情况', '负责人'],
+                'filter': {'conjunction': 'and', 'conditions': [
+                    {'field_name': '跟进情况', 'operator': 'is', 'value': ['false']}]},
+            },
+            timeout=120)  # 筛选后单页很快，保留余量防偶发慢请求
+        data = resp.json()
+        if data.get('code') != 0:
+            raise RuntimeError('读取多维表格数据失败({}): {}'.format(
+                data.get('code'), data.get('msg')))
+        d = data.get('data') or {}
+        for it in (d.get('items') or []):
+            rows.append(it.get('fields') or {})
+        if not d.get('has_more') or not d.get('page_token'):
+            break
+        page_token = d.get('page_token')
+    return rows
+
+
+def _unfollowed_stats_text(rows):
+    """数据行→未跟进提醒文本（负责人→未跟进订单数）。
+
+    未跟进=「跟进情况」非True（None/False/缺字段/怪值都算未跟进）。
+    负责人取「负责人」人员列第一个name非空的显示名，否则归未匹配组。
+    排序同_notify_stats_text：数量降序、同数按名称升序、未匹配组垫底。
+    无未跟进行返回''。
+    """
+    groups = {}
+    total = 0
+    for row in rows:
+        if row.get('跟进情况') is True:
+            continue
+        total += 1
+        display = ''
+        for person in (row.get('负责人') or []):
+            name = ''
+            if isinstance(person, dict):
+                name = (person.get('name') or '').strip()
+            if name:
+                display = name
+                break
+        if display:
+            key = display
+        else:
+            key, display = '未匹配', '未匹配负责人'
+        if key in groups:
+            groups[key][1] += 1
+        else:
+            groups[key] = [display, 1]
+    if not total:
+        return ''
+    rows_sorted = sorted(
+        groups.items(), key=lambda kv: (kv[0] == '未匹配', -kv[1][1], kv[1][0]))
+    lines = ['【未跟进订单提醒】{} 共 {} 单未跟进'.format(
+        datetime.now().strftime('%Y-%m-%d'), total)]
+    for _, (display, count) in rows_sorted:
+        lines.append('{}：{} 单'.format(display, count))
+    lines.append('（处理后请到飞书表格勾选「跟进情况」）')
+    return '\n'.join(lines)
+
+
+@shared_task
+def send_unfollowed_orders_reminder():
+    """未跟进订单群提醒：读飞书表格「跟进情况」未勾选行，按负责人统计推群机器人。
+
+    口径：未跟进=「跟进情况」非True；无未跟进行不发；webhook从env/.env读
+    FEISHU_BOT_WEBHOOK，未配置跳过（不读表不推送）。整段读表/统计/推送包在
+    try内，任何异常不外抛转status='error'返回。返回dict仅含str/int：
+    {'status': 'sent'/'skipped'/'error', 'unfollowed_count': N, 'message': '...'}。
+    绝不把webhook地址写入message（含requests异常串，只留异常类型）。
+    错误按stage标注失败阶段（获取飞书token/读取多维表格数据/机器人推送），
+    读表失败不得标成机器人推送失败。
+    """
+    stage = '获取飞书token'
+    try:
+        webhook = _feishu_env('FEISHU_BOT_WEBHOOK')
+        if not webhook:
+            return {'status': 'skipped', 'unfollowed_count': 0,
+                    'message': '未配置FEISHU_BOT_WEBHOOK，跳过推送'}
+        token = _feishu_tenant_token()
+        app_token = _feishu_env('FEISHU_BITABLE_APP_TOKEN') or FEISHU_BITABLE_APP_TOKEN
+        table_id = _feishu_env('FEISHU_BITABLE_TABLE_ID') or FEISHU_BITABLE_TABLE_ID
+        stage = '读取多维表格数据'
+        rows = _feishu_unfollowed_records(token, app_token, table_id)
+        unfollowed_count = 0
+        for row in rows:
+            if row.get('跟进情况') is not True:
+                unfollowed_count += 1
+        text = _unfollowed_stats_text(rows)
+        if not unfollowed_count:
+            return {'status': 'skipped', 'unfollowed_count': 0,
+                    'message': '无未跟进订单'}
+        stage = '机器人推送'
+        resp = requests.post(
+            webhook,
+            json={'msg_type': 'text', 'content': {'text': text}},
+            timeout=15)
+        data = resp.json()
+        for key in ('code', 'StatusCode'):
+            val = data.get(key)
+            if val is not None and val != 0:
+                return {'status': 'error', 'unfollowed_count': 0,
+                        'message': '机器人推送失败: 飞书返回({}): {}'.format(
+                            val, data.get('msg') or data.get('StatusMessage') or '')}
+        return {'status': 'sent', 'unfollowed_count': unfollowed_count,
+                'message': '已推送未跟进提醒'}
+    except requests.exceptions.RequestException as e:
+        # 异常串可能带webhook地址，只留异常类型，绝不外泄webhook
+        return {'status': 'error', 'unfollowed_count': 0,
+                'message': '{}失败: 请求异常({})'.format(stage, e.__class__.__name__)}
+    except Exception as e:
+        if stage == '机器人推送':
+            msg = '机器人推送失败: {}'.format(str(e))
+        else:
+            # 读表链路helper错误自述原因（获取飞书token失败/读取多维表格数据失败…），原样透传
+            msg = str(e) or '{}失败: 未知错误'.format(stage)
+        return {'status': 'error', 'unfollowed_count': 0, 'message': msg}
+
+
 def send_feishu_low_profit_notify(batch):
     """把本批次通知明细逐行写入飞书多维表格（records/batch_create，每批≤500行）。
 
@@ -1369,8 +1614,11 @@ def send_feishu_low_profit_notify(batch):
                 if data.get('code') != 0:
                     raise RuntimeError('飞书写入记录失败({}): {}'.format(
                         data.get('code'), data.get('msg')))
+        # 写入成功后推送群机器人统计（失败只追加说明，不影响sent状态）
+        note = send_feishu_bot_summary(logs)
         batch.notify_status = 'sent'
-        batch.notify_message = '飞书写入{}条记录'.format(len(records))
+        batch.notify_message = ('飞书写入{}条记录'.format(len(records))
+                                + ('；' + note if note else ''))[:500]
     except Exception as e:
         batch.notify_status = 'failed'
         batch.notify_message = str(e)[:500]

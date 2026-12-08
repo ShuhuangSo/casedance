@@ -80,6 +80,10 @@ app.conf.beat_schedule = {
         'task': 'mbapi.tasks.sync_low_profit_orders',  # 马帮已结算订单低利润/亏本检查通知
         'schedule': crontab(minute='0', hour='11'),  # 每天11点执行
     },
+    'mb-unfollowed-reminder-daily': {
+        'task': 'mbapi.tasks.send_unfollowed_orders_reminder',  # 飞书表格未跟进订单群提醒
+        'schedule': crontab(minute='0', hour='17'),  # 每天17点执行
+    },
 }
 # 自动从所有已注册的django app中加载任务
 app.autodiscover_tasks(lambda: settings.INSTALLED_APPS)

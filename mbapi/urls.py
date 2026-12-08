@@ -60,4 +60,8 @@ urlpatterns = [
     path('notify_resend/',
          views.NotifyResendView.as_view(),
          name='mb_notify_resend'),
+    # 手动触发未跟进订单群提醒（测试用）
+    path('unfollowed_reminder/',
+         views.UnfollowedReminderView.as_view(),
+         name='mb_unfollowed_reminder'),
 ]

@@ -32,7 +32,8 @@ from mbapi.models import MbNotifyBatch, MbNotifyConfig, MbNotifyLog, Orders, Ord
 from mbapi.tasks import (get_orders_task, get_day_orders_report_task,
                          get_week_orders_report_task, execute_query_dict,
                          send_feishu_low_profit_notify,
-                         sync_low_profit_orders)
+                         sync_low_profit_orders,
+                         send_unfollowed_orders_reminder)
 from mbapi.tracking import (TRACK_BATCH_SIZE, UBI_SHIPPING_METHODS,
                             TrackingError, empty_result, format_events,
                             format_result, ubi_track)
@@ -925,6 +926,16 @@ class NotifyResendView(APIView):
             'notify_status': batch.notify_status,
             'notify_message': batch.notify_message,
         })
+
+
+class UnfollowedReminderView(APIView):
+    """手动触发未跟进订单群提醒（测试用），结果经 /mb/result/<task_id> 查询"""
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        task = send_unfollowed_orders_reminder.delay()
+        return Response({'status': 'started', 'task_id': task.id})
 
 
 # ====================== /logistic/ 端点 ======================

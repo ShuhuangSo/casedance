@@ -66,7 +66,7 @@ app.conf.beat_schedule = {
     },
     'mb-get-oneweek-orders-daily': {
         'task': 'mbapi.tasks.get_oneweek_orders',  # 获取马帮最近7天订单
-        'schedule': crontab(minute='30', hour='0'),  # 每天0点30分执行
+        'schedule': crontab(minute='30', hour='8'),  # 每天8点30分执行
     },
     'mb-send-day-report-daily': {
         'task': 'mbapi.tasks.get_day_orders_report_task',  # 马帮订单日报发送飞书

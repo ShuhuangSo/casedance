@@ -161,6 +161,72 @@ def ubi_track(tracking_nos):
     return data.get('data') or {}
 
 
+# ====================== SSD（澳邮）物流跟踪 ======================
+
+SSD_TRACK_URL = 'http://120.79.143.246:3000/api/re-toms/v1'
+
+# 目前支持查询的SSD公司渠道（其余渠道暂不查询，返回空跟踪信息）
+SSD_SHIPPING_METHODS = {
+    '澳邮专线',
+    '澳洲特惠小包',
+    '澳洲特货小包',
+    '澳邮-特货专线',
+}
+
+
+def ssd_track(tracking_nos):
+    """
+    批量查询SSD跟踪号（无需认证，逗号分隔）
+    返回 {跟踪号: {'track_status': str, 'newest_track_date': str,
+                  'newest_track_content': str, 'events': [...]} }
+    事件映射为UBI同形eventTime/activity/location/eventCode，供format_events复用。
+    code!=200/非JSON抛TrackingError；单号查不到数据不报错（返回缺省）。
+    """
+    payload = {
+        'method': 'getTrackInfoOutside',
+        'param': {'codes': ','.join(tracking_nos)},
+    }
+    try:
+        resp = requests.post(SSD_TRACK_URL, json=payload, timeout=30)
+    except requests.RequestException as e:
+        raise TrackingError(f'SSD跟踪接口请求失败: {str(e)}')
+    try:
+        data = resp.json()
+    except ValueError:
+        raise TrackingError(f'SSD跟踪接口返回非JSON(状态码{resp.status_code})')
+    if data.get('code') != 200:
+        raise TrackingError(
+            f"SSD跟踪查询失败: {data.get('message') or data.get('code') or '未知错误'}"
+        )
+    detail = (data.get('data') or {}).get('detail') or {}
+    items = detail.get('') or []
+    if not items:
+        # 无「全部」桶时合并各状态桶（防御）
+        for bucket in detail.values():
+            items.extend(bucket or [])
+    out = {}
+    for it in items:
+        code = (it.get('code') or '').strip()
+        if not code:
+            continue
+        d = it.get('data') or {}
+        events = []
+        for t in (d.get('track_detail_list') or []):
+            events.append({
+                'eventTime': t.get('track_date') or '',
+                'activity': (t.get('track_content') or '').strip(),
+                'location': (t.get('track_location') or '').strip(),
+                'eventCode': t.get('track_code') or '',
+            })
+        out[code] = {
+            'track_status': d.get('track_status') or '',
+            'newest_track_date': d.get('newest_track_date') or '',
+            'newest_track_content': (d.get('newest_track_content') or '').strip(),
+            'events': events,
+        }
+    return out
+
+
 # ====================== 返回格式化 ======================
 
 
@@ -178,12 +244,12 @@ STATUS_CN = {
 def status_of(activity, event_code, source_activity=''):
     texts = ((activity or '') + ' ' + (source_activity or '')).upper()
     code = (event_code or '').upper()
-    if code in ('DLD', 'POD') or 'DELIVERED' in texts or 'SIGNED' in texts:
+    if code in ('DLD', 'POD', 'CC') or 'DELIVERED' in texts or 'SIGNED' in texts:
         return 'delivered'
     if 'OFD' in code or 'FOR DELIVERY' in texts:
         return 'out_for_delivery'
     if ('EXCEPTION' in texts or 'FAILED' in texts or 'RETURN' in texts
-            or 'UNSUCCESSFUL' in texts):
+            or 'UNSUCCESSFUL' in texts or code in ('CF', 'UE')):
         return 'exception'
     if 'SHIPPING INFORMATION' in texts or 'MANIFEST' in texts:
         return 'info_received'
@@ -252,3 +318,48 @@ def format_events(events):
             'status_code': status_code,
         })
     return out
+
+
+# SSD track_status → 前端status_code（与UBI同一套词汇）
+# AF已上网 ND运输途中 CC已妥投 CF妥投失败 UE已退件；
+# CF/UE归入exception，具体事由由last_event轨迹文案承载
+SSD_STATUS_MAP = {
+    'AF': 'picked_up',
+    'ND': 'in_transit',
+    'CC': 'delivered',
+    'CF': 'exception',
+    'UE': 'exception',
+}
+
+
+def format_ssd_result(order_id, tracking_no, info):
+    """把SSD跟踪信息格式化为前端需要的重点信息（状态以track_status为准）"""
+    if not info:
+        return empty_result(order_id, tracking_no)
+    events = sorted(info.get('events') or [],
+                    key=lambda e: e.get('eventTime') or '',
+                    reverse=True)
+    status_code = SSD_STATUS_MAP.get((info.get('track_status') or '').upper())
+    if not status_code and events:
+        # track_status缺失时按最新事件文案兜底
+        status_code = status_of(events[0].get('activity'),
+                                events[0].get('eventCode'))
+    if not status_code:
+        return empty_result(order_id, tracking_no)
+    if events:
+        last_update = (events[0].get('eventTime')
+                       or info.get('newest_track_date') or '')
+        last_event = event_line(events[0])
+    else:
+        # 轨迹列表为空时取接口的最新轨迹字段
+        last_update = info.get('newest_track_date') or ''
+        last_event = info.get('newest_track_content') or ''
+    return {
+        'orderId': order_id,
+        'trackingNumber': tracking_no,
+        'status': STATUS_CN.get(status_code, ''),
+        'status_code': status_code,
+        'last_update': last_update,
+        'last_event': last_event,
+        'signed': status_code == 'delivered',
+    }

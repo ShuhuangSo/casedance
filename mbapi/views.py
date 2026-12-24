@@ -34,9 +34,10 @@ from mbapi.tasks import (get_orders_task, get_day_orders_report_task,
                          send_feishu_low_profit_notify,
                          sync_low_profit_orders,
                          send_unfollowed_orders_reminder)
-from mbapi.tracking import (TRACK_BATCH_SIZE, UBI_SHIPPING_METHODS,
-                            TrackingError, empty_result, format_events,
-                            format_result, ubi_track)
+from mbapi.tracking import (SSD_SHIPPING_METHODS, TRACK_BATCH_SIZE,
+                            UBI_SHIPPING_METHODS, TrackingError, empty_result,
+                            format_events, format_result, format_ssd_result,
+                            ssd_track, ubi_track)
 from mbapi.utils import load_config, update_cookie
 
 # sql-query 仅允许查询的表
@@ -666,23 +667,29 @@ class GetOrderListView(APIView):
 
 def query_tracking(trackings):
     """
-    校验并批量查询跟踪信息
+    校验并批量查询跟踪信息（UBI走eTower，SSD走澳邮接口）
     返回(基础结果列表, 原始事件列表)，与trackings等长
     """
     results = [None] * len(trackings)
     events_all = [None] * len(trackings)
     ubi_items = []  # (序号, 订单号, 跟踪号)
+    ssd_items = []
     for idx, item in enumerate(trackings):
         item = item if isinstance(item, dict) else {}
         order_id = item.get('orderId') or ''
         tracking_no = (item.get('trackingNumber') or '').strip()
         shipping_method = (item.get('shippingMethod') or '').strip()
-        if not tracking_no or shipping_method not in UBI_SHIPPING_METHODS:
-            # 非UBI渠道暂不查询，返回空跟踪信息
+        if not tracking_no:
             results[idx] = empty_result(order_id, tracking_no)
             events_all[idx] = []
-        else:
+        elif shipping_method in UBI_SHIPPING_METHODS:
             ubi_items.append((idx, order_id, tracking_no))
+        elif shipping_method in SSD_SHIPPING_METHODS:
+            ssd_items.append((idx, order_id, tracking_no))
+        else:
+            # 不支持的渠道暂不查询，返回空跟踪信息
+            results[idx] = empty_result(order_id, tracking_no)
+            events_all[idx] = []
 
     if ubi_items:
         try:
@@ -700,6 +707,19 @@ def query_tracking(trackings):
         except TrackingError as e:
             raise APIException(str(e))
 
+    if ssd_items:
+        try:
+            info_map = {}
+            tracking_nos = [t for _, _, t in ssd_items]
+            for i in range(0, len(tracking_nos), TRACK_BATCH_SIZE):
+                info_map.update(ssd_track(tracking_nos[i:i + TRACK_BATCH_SIZE]))
+            for idx, order_id, tracking_no in ssd_items:
+                info = info_map.get(tracking_no)
+                results[idx] = format_ssd_result(order_id, tracking_no, info)
+                events_all[idx] = (info or {}).get('events') or []
+        except TrackingError as e:
+            raise APIException(str(e))
+
     return results, events_all
 
 
@@ -710,7 +730,7 @@ class GetTrackingInfoView(APIView):
 
     def post(self, request):
         """
-        物流跟踪查询（目前支持UBI公司渠道，其余渠道返回空跟踪信息）
+        物流跟踪查询（目前支持UBI/SSD公司渠道，其余渠道返回空跟踪信息）
         参数:
             trackings: 跟踪列表，格式示例:
             [{"orderId": "MB202611010001",
@@ -735,7 +755,7 @@ class GetTrackingDetailView(APIView):
         """
         全部跟踪过程查询（入参同get_tracking_info）
         在原字段基础上多返回events轨迹列表，每条含time/event/status_code，
-        按时间倒序最新在前；非UBI渠道或无轨迹时events为空列表
+        按时间倒序最新在前；不支持的渠道或无轨迹时events为空列表
         """
         body = request.data if isinstance(request.data, dict) else {}
         trackings = body.get('trackings')

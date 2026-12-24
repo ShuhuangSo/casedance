@@ -38,11 +38,11 @@ urlpatterns = [
     path('get_order_list_info/',
          views.GetOrderListView.as_view(),
          name='mb_get_order_list_info'),
-    # 物流跟踪查询（UBI渠道）
+    # 物流跟踪查询（UBI/SSD渠道）
     path('get_tracking_info/',
          views.GetTrackingInfoView.as_view(),
          name='mb_get_tracking_info'),
-    # 物流全部跟踪过程（UBI渠道）
+    # 物流全部跟踪过程（UBI/SSD渠道）
     path('get_tracking_detail/',
          views.GetTrackingDetailView.as_view(),
          name='mb_get_tracking_detail'),

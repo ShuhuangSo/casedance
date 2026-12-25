@@ -282,3 +282,9 @@ MB_REPORT_TOKEN = os.environ.get('MB_REPORT_TOKEN', '')
 # ======================
 ETOWER_USER = os.environ.get('ETOWER_USER', '')
 ETOWER_PASSWORD = os.environ.get('ETOWER_PASSWORD', '')
+
+# ======================
+# 中通国际物流跟踪账号（mbapi物流跟踪接口用）
+# ======================
+ZTO_USER = os.environ.get('ZTO_USER', '')
+ZTO_PASSWORD = os.environ.get('ZTO_PASSWORD', '')

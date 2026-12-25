@@ -35,9 +35,11 @@ from mbapi.tasks import (get_orders_task, get_day_orders_report_task,
                          sync_low_profit_orders,
                          send_unfollowed_orders_reminder)
 from mbapi.tracking import (SSD_SHIPPING_METHODS, TRACK_BATCH_SIZE,
-                            UBI_SHIPPING_METHODS, TrackingError, empty_result,
+                            UBI_SHIPPING_METHODS, ZTO_SHIPPING_METHODS,
+                            TrackingError, empty_result,
                             format_events, format_result, format_ssd_result,
-                            ssd_track, ubi_track)
+                            format_zto_result, ssd_track, ubi_track,
+                            zto_track)
 from mbapi.utils import load_config, update_cookie
 
 # sql-query 仅允许查询的表
@@ -667,13 +669,14 @@ class GetOrderListView(APIView):
 
 def query_tracking(trackings):
     """
-    校验并批量查询跟踪信息（UBI走eTower，SSD走澳邮接口）
+    校验并批量查询跟踪信息（UBI走eTower，SSD走澳邮接口，中通国际走ZTO接口）
     返回(基础结果列表, 原始事件列表)，与trackings等长
     """
     results = [None] * len(trackings)
     events_all = [None] * len(trackings)
     ubi_items = []  # (序号, 订单号, 跟踪号)
     ssd_items = []
+    zto_items = []
     for idx, item in enumerate(trackings):
         item = item if isinstance(item, dict) else {}
         order_id = item.get('orderId') or ''
@@ -686,6 +689,8 @@ def query_tracking(trackings):
             ubi_items.append((idx, order_id, tracking_no))
         elif shipping_method in SSD_SHIPPING_METHODS:
             ssd_items.append((idx, order_id, tracking_no))
+        elif shipping_method in ZTO_SHIPPING_METHODS:
+            zto_items.append((idx, order_id, tracking_no))
         else:
             # 不支持的渠道暂不查询，返回空跟踪信息
             results[idx] = empty_result(order_id, tracking_no)
@@ -720,6 +725,17 @@ def query_tracking(trackings):
         except TrackingError as e:
             raise APIException(str(e))
 
+    if zto_items:
+        try:
+            # zto_track内部按单批20个分批查询
+            info_map = zto_track([t for _, _, t in zto_items])
+            for idx, order_id, tracking_no in zto_items:
+                info = info_map.get(tracking_no)
+                results[idx] = format_zto_result(order_id, tracking_no, info)
+                events_all[idx] = (info or {}).get('events') or []
+        except TrackingError as e:
+            raise APIException(str(e))
+
     return results, events_all
 
 
@@ -730,7 +746,7 @@ class GetTrackingInfoView(APIView):
 
     def post(self, request):
         """
-        物流跟踪查询（目前支持UBI/SSD公司渠道，其余渠道返回空跟踪信息）
+        物流跟踪查询（目前支持UBI/SSD/中通国际公司渠道，其余渠道返回空跟踪信息）
         参数:
             trackings: 跟踪列表，格式示例:
             [{"orderId": "MB202611010001",

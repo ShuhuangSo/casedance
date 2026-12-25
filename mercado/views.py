@@ -479,44 +479,72 @@ class MLProductViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
         warnings.filterwarnings('ignore')
 
         data = request.data
-        wb = openpyxl.load_workbook(data['excel'])
-        sheet = wb['上传模板']
+        if not data.get('excel'):
+            return Response({
+                'msg': '请上传Excel文件',
+                'status': 'error'
+            },
+                            status=status.HTTP_202_ACCEPTED)
+        try:
+            wb = openpyxl.load_workbook(data['excel'])
+            sheet = wb['上传模板']
+        except Exception:
+            # 文件损坏/sheet名不对等，返回错误提醒而不是500
+            return Response({
+                'msg': '无法读取的Excel文件，请下载最新模板',
+                'status': 'error'
+            },
+                            status=status.HTTP_202_ACCEPTED)
 
         add_list = []
+        err_list = []  # 行级错误提醒：第N行:原因
+        seen_skus = set()  # 同表内已接受的SKU，防同文件重复导入
         if sheet.max_row <= 1:
             return Response({
                 'msg': '表格不能为空',
                 'status': 'error'
             },
                             status=status.HTTP_202_ACCEPTED)
-        if sheet['V1'].value != '是否带电 1/0':
+        # 校验表头列位（V带电/X带磁），旧模板列位错位直接拒绝
+        if (sheet['V1'].value != '是否带电 1/0'
+                or sheet['X1'].value != '是否带磁1/0'):
             return Response({
                 'msg': '表格有误，请下载最新模板',
                 'status': 'error'
             },
                             status=status.HTTP_202_ACCEPTED)
 
-        for cell_row in list(sheet)[1:]:
+        for row_idx, cell_row in enumerate(list(sheet)[1:], start=2):
             # 检查1，2列是否为空，空则跳过
             row_status = cell_row[0].value and cell_row[1].value
             if not row_status:
                 continue
 
-            # 检查型号是否已存在
-            is_exist = MLProduct.objects.filter(
-                sku=cell_row[0].value.strip()).count()
+            sku = str(cell_row[0].value).strip()
+            shop_name = str(cell_row[6].value or '').strip()
+            # 检查型号是否已存在（含同文件内重复行）
+            is_exist = sku in seen_skus or MLProduct.objects.filter(
+                sku=sku).count()
             if is_exist:
+                err_list.append('第{row}行:SKU已存在({sku})'.format(
+                    row=row_idx, sku=sku))
                 continue
             # 检查店铺是否存在
-            sp = Shop.objects.filter(name=cell_row[6].value.strip()).first()
+            if not shop_name:
+                err_list.append('第{row}行:上架店铺必填'.format(row=row_idx))
+                continue
+            sp = Shop.objects.filter(name=shop_name).first()
             if not sp:
+                err_list.append('第{row}行:店铺不存在({shop})'.format(
+                    row=row_idx, shop=shop_name))
                 continue
             platform = sp.platform
             # 检查对应平台upc列是否强制
             if platform == 'MERCADO':
                 if not cell_row[2].value:
+                    err_list.append(
+                        '第{row}行:美客多平台UPC必填'.format(row=row_idx))
                     continue
-            sku = cell_row[0].value
             p_name = cell_row[1].value
             upc = cell_row[2].value
             # 自动申请upc
@@ -571,10 +599,13 @@ class MLProductViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
                 is_water = True
             else:
                 is_water = False
-            buy_url = cell_row[23].value
-            sale_url = cell_row[24].value
-            refer_url = cell_row[25].value
+            # 是否带磁列（兼容数字1/'1'）
+            is_magnet = cell_row[23].value in (1, '1')
+            buy_url = cell_row[24].value
+            sale_url = cell_row[25].value
+            refer_url = cell_row[26].value
 
+            seen_skus.add(sku)
             add_list.append(
                 MLProduct(
                     sku=sku,
@@ -601,11 +632,26 @@ class MLProductViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
                     use=use,
                     is_elec=is_elec,
                     is_water=is_water,
+                    is_magnet=is_magnet,
                     buy_url=buy_url,
                     sale_url=sale_url,
                     refer_url=refer_url,
                     user_id=request.user.id,
                 ))
+        # 一行都没导入：有错报错，无数据报空表格
+        if not add_list:
+            if err_list:
+                return Response({
+                    'msg': '导入失败：' + '；'.join(err_list),
+                    'status': 'error',
+                    'errors': err_list
+                },
+                                status=status.HTTP_202_ACCEPTED)
+            return Response({
+                'msg': '表格不能为空',
+                'status': 'error'
+            },
+                            status=status.HTTP_202_ACCEPTED)
         MLProduct.objects.bulk_create(add_list)
 
         # 创建操作日志
@@ -616,7 +662,13 @@ class MLProductViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
         log.user = request.user
         log.save()
 
-        return Response({'msg': '成功上传'}, status=status.HTTP_200_OK)
+        msg = '成功上传{add}个'.format(add=len(add_list))
+        if err_list:
+            msg += '，跳过{skip}行'.format(skip=len(err_list))
+        resp = {'msg': msg}
+        if err_list:
+            resp['errors'] = err_list
+        return Response(resp, status=status.HTTP_200_OK)
 
     # ML产品图片上传
     @action(methods=['post'], detail=False, url_path='image_upload')
@@ -735,7 +787,7 @@ class MLProductViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
         if not ids or not fields:
             return Response({'msg': '参数不完整'}, status=status.HTTP_400_BAD_REQUEST)
 
-        allowed_fields = {'p_status', 'item_id', 'site', 'shop', 'platform', 'group_id'}
+        allowed_fields = {'p_status', 'item_id', 'site', 'shop', 'platform', 'group_id', 'is_magnet'}
         update_data = {k: v for k, v in fields.items() if k in allowed_fields}
         if not update_data:
             return Response({'msg': '没有可修改的字段'}, status=status.HTTP_400_BAD_REQUEST)
